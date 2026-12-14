@@ -128,6 +128,7 @@ fn base_at(keyset: Keyset, id: u32) -> Base {
                 fee: 1_000,
             },
         },
+        rune: None,
     })
     .unwrap()
 }

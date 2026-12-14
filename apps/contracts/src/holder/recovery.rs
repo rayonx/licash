@@ -1545,7 +1545,7 @@ impl<'a, T: Transport, C: Chain> Run<'a, T, C> {
                 | Stage::Challenged => self.watch(stage, &mut state, tip).await?,
                 Stage::Contesting => self.contesting(&mut state, tip).await?,
                 Stage::TimingOut | Stage::Succeeding => self.finishing(&mut state, tip).await?,
-                Stage::TimedOut | Stage::Paid => self.sweep(&mut state, tip)?,
+                Stage::TimedOut | Stage::Paid => self.sweep(&mut state, tip).await?,
                 Stage::Sweeping => self.swept(&mut state, tip).await?,
                 Stage::Folding => self.folding(&mut state, tip).await?,
                 Stage::Done | Stage::Lost | Stage::GivingUp => Next::Wait,
@@ -4055,7 +4055,7 @@ impl<T: Transport, C: Chain> Run<'_, T, C> {
         }
         Ok(Next::Save)
     }
-    fn sweep(&self, state: &mut State, tip: u32) -> Result<Next> {
+    async fn sweep(&self, state: &mut State, tip: u32) -> Result<Next> {
         let payout = state.payout.as_ref().context("no payout")?;
         let paid = payout.compute_txid();
         let height = state.payout_height.context("payout is unconfirmed")?;
@@ -4097,8 +4097,13 @@ impl<T: Transport, C: Chain> Run<'_, T, C> {
         let left = left_over(state, self.rate)?;
         let to = self.wallet.fallback_address()?.script_pubkey();
         let key = &self.keys.party.payment;
+        let is_runes = self.o.base.parts().rune.is_some();
         let sweep = |left: &[(OutPoint, TxOut)]| {
-            dispute::sweep_owned(&owned, left, key, &wire, to.clone(), self.rate)
+            if is_runes {
+                dispute::sweep_owned_runes(&owned, left, key, &wire, to.clone(), self.rate)
+            } else {
+                dispute::sweep_owned(&owned, left, key, &wire, to.clone(), self.rate)
+            }
         };
         // Her payout's outputs worth their input at this rate, with what is
         // left her.
@@ -4132,10 +4137,55 @@ impl<T: Transport, C: Chain> Run<'_, T, C> {
                     || (old.input.first()).is_some_and(|i| leftover(&i.previous_output))
             })
             .cloned();
-        let sweep = match (sweep, made) {
+        let mut sweep = match (sweep, made) {
             (None, _) if owned.is_empty() => None,
             (sweep, made) => made.or(sweep),
         };
+        // For Runes payouts, each bit-carrier output carries only 330 sat of BTC,
+        // which is less than the WOTS script-path sweep fee. Attach one BTC-only
+        // wallet coin to pay the miner fee so all claimed Runes consolidate onto
+        // vout 0 (via Runes default allocation) and BTC change returns on vout 1.
+        if is_runes && sweep.is_none() && !owned.is_empty() {
+            let mut free = super::coins(self.wallet, self.wallet_file)?;
+            free.sort_by_key(|c| c.value);
+            #[cfg(feature = "node")]
+            let ord = std::env::var("LICASH_ORD_URL")
+                .ok()
+                .filter(|u| !u.trim().is_empty())
+                .and_then(|u| crate::ord::OrdClient::new(&u).ok());
+            for coin in free {
+                if coin.value < 1_000 {
+                    continue;
+                }
+                #[cfg(feature = "node")]
+                if let Some(ref ord) = ord {
+                    match ord.is_btc_only(coin.outpoint).await {
+                        Ok(true) => {}
+                        _ => continue,
+                    }
+                }
+                let Some(out) = self.wallet.silent_coin_output(&coin.outpoint)? else {
+                    continue;
+                };
+                if let Some(tx) = dispute::sweep_owned_runes_with_fee(
+                    &owned,
+                    &left,
+                    &[(coin.outpoint, out)],
+                    key,
+                    &wire,
+                    to.clone(),
+                    self.rate,
+                    |tx, prevouts, idx| {
+                        Ok(self.wallet.sign_input(tx, prevouts, idx)?.input[idx]
+                            .witness
+                            .clone())
+                    },
+                )? {
+                    sweep = Some(tx);
+                    break;
+                }
+            }
+        }
         let Some(sweep) = sweep else {
             if owned.is_empty() {
                 // Nothing of the payout is hers (a corrected zero), or what

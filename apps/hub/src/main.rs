@@ -253,6 +253,33 @@ struct Chain {
         requires = "contracts"
     )]
     contracts_payout_wallet: Option<String>,
+    /// External `ord` HTTP server (`--index-runes`) for Bitcoin Runes UTXO
+    /// selection and Runestone verification.
+    #[arg(
+        long = "ord-url",
+        value_name = "URL",
+        env = "LICASH_HUB_ORD_URL",
+        requires = "contracts"
+    )]
+    ord_url: Option<String>,
+    /// Bitcoin Rune ID (`BLOCK:TX`, e.g. `194:2`) or spaced name (`COMMON•GOODS•MOCK`)
+    /// backing contracts on this hub.
+    #[arg(
+        long = "rune",
+        value_name = "RUNE",
+        env = "LICASH_HUB_RUNE",
+        requires = "ord_url"
+    )]
+    rune: Option<String>,
+    /// Raw Rune subunits per contract unit (defaults to 1).
+    #[arg(
+        long = "rune-unit",
+        value_name = "SUBUNITS",
+        env = "LICASH_HUB_RUNE_UNIT",
+        default_value_t = 1,
+        requires = "rune"
+    )]
+    rune_unit: u128,
     /// Scale the prover's estimate of each proof by this, as the hub admits
     /// contracts (it opens one only if its prover could prove an exit of
     /// every contract it holds at once, in an assert window) and as it
@@ -1266,6 +1293,9 @@ fn command(cli: Cli) -> anyhow::Result<()> {
             let witnessing = chain.witnesses.clone();
             let opening_fee = chain.contracts_fee;
             let own_setup_fee = chain.contracts_own_setup_fee;
+            let ord_url = chain.ord_url.clone();
+            let rune_arg = chain.rune.clone();
+            let rune_unit = chain.rune_unit;
             let wallet = match (&chain.contracts_wallet, &chain.url) {
                 (Some(url), _) => Some(url.parse::<Source>().context("--contracts-wallet")?),
                 (None, Some(url)) if contracting && url.starts_with("esplora+") => anyhow::bail!(
@@ -1412,6 +1442,31 @@ fn command(cli: Cli) -> anyhow::Result<()> {
                         .context("the contracts under their holders' own setups")?;
                     if let Some(depth) = work_depth {
                         openings.ask_work(depth).context("--contracts-work-depth")?;
+                    }
+                    if let Some(ord_url) = &ord_url {
+                        let rune_query = rune_arg.as_deref().context("--ord-url requires --rune")?;
+                        let ord = licash_contracts::ord::OrdClient::new(ord_url)
+                            .context("--ord-url")?;
+                        let status = runtime
+                            .block_on(ord.status())
+                            .context("checking --ord-url /status")?;
+                        let info = runtime
+                            .block_on(ord.rune(rune_query))
+                            .with_context(|| format!("resolving --rune {rune_query}"))?;
+                        let terms = licash::rune::RuneTerms {
+                            id: info.id,
+                            unit_subunits: rune_unit,
+                        };
+                        openings.with_runes(ord, terms).context("--rune")?;
+                        tracing::info!(
+                            ord_url,
+                            ord_chain = %status.chain,
+                            ord_height = ?status.height,
+                            rune_id = %info.id,
+                            rune_name = %info.spaced_rune,
+                            unit_subunits = rune_unit,
+                            "hub contracts configured for Bitcoin Runes"
+                        );
                     }
                     openings
                         .scale_proofs(proof_scale)

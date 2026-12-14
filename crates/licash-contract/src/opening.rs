@@ -5,6 +5,7 @@ use licash::{
     base::{Base, ChainTerms, Close, Fees, GraphTerms, Limits, Parts, Recipe},
     chain::Checkpoint,
     note::Keyset,
+    rune::{Artifact, RuneTerms, Runestone},
     spend::ChainProfile,
 };
 use lichen_babe::{
@@ -246,6 +247,7 @@ pub struct Quote {
     pub chain: ChainTerms,
     pub limits: Limits,
     pub fees: Fees,
+    pub rune: Option<RuneTerms>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Floors {
@@ -350,6 +352,7 @@ impl Quote {
             chain: p.chain.clone(),
             limits: p.limits.clone(),
             fees: p.fees.clone(),
+            rune: p.rune,
         }
     }
     pub fn check(&self, profile: ChainProfile) -> Result<()> {
@@ -421,6 +424,15 @@ impl Quote {
             afforded as f64 / 1_000.0,
             f.reserve_rate as f64 / 1_000.0
         );
+        if let Some(rune) = self.rune {
+            ensure!(
+                licash::recovery::runes(g.id),
+                "runes quote requires graph id >= {}, got {}",
+                licash::recovery::RUNES_FROM,
+                g.id
+            );
+            rune.validate()?;
+        }
         Ok(())
     }
 }
@@ -486,6 +498,7 @@ fn offer(
             script: open.close.script.to_bytes(),
             fee: open.close.fee,
         },
+        rune: quote.rune,
     })?)
 }
 
@@ -528,7 +541,25 @@ fn price(g: &GraphTerms, f: &Fees) -> Result<u64> {
         .and_then(|p| p.checked_add(u64::from(g.deposit_units)))
         .context("price overflow")
 }
+fn price_for(g: &GraphTerms, f: &Fees, rune: Option<RuneTerms>) -> Result<u64> {
+    if rune.is_some() {
+        g.reserve_alice
+            .checked_add(f.opening_fee_quote.max(g.dust))
+            .context("price overflow")
+    } else {
+        price(g, f)
+    }
+}
+#[cfg(test)]
 fn check_deposit(open: &wire::Open, g: &GraphTerms, f: &Fees) -> Result<()> {
+    check_deposit_for(open, g, f, None)
+}
+fn check_deposit_for(
+    open: &wire::Open,
+    g: &GraphTerms,
+    f: &Fees,
+    rune: Option<RuneTerms>,
+) -> Result<()> {
     ensure!(open.coin.script_pubkey.is_p2tr(), "deposit must be taproot");
     ensure!(
         segwit(&open.party.payout_spk),
@@ -538,7 +569,7 @@ fn check_deposit(open: &wire::Open, g: &GraphTerms, f: &Fees) -> Result<()> {
         .coin
         .value
         .to_sat()
-        .checked_sub(price(g, f)?)
+        .checked_sub(price_for(g, f, rune)?)
         .context("deposit below price")?;
     // No change comes back to her: the coin pays the price and, in her part
     // of the contract, all it can, so that what is left is no output's worth.
@@ -688,6 +719,35 @@ fn check_funds(
         .context("fee overflow")?
         / 1000;
     ensure!(fee <= max, "F exceeds fee ceiling");
+    if let Some(rt) = base.parts().rune {
+        let cap_subunits = rt.subunits(base.parts().pool()?)?;
+        match Runestone::decipher(funding) {
+            Some(Artifact::Runestone(rs)) => {
+                let allocated: u128 = rs
+                    .edicts
+                    .iter()
+                    .filter(|e| e.id == rt.id && e.output == FUNDING_VOUT)
+                    .try_fold(0u128, |acc, e| acc.checked_add(e.amount))
+                    .context("funding runestone edict overflow")?;
+                let sends_all_to_contract = rs
+                    .edicts
+                    .iter()
+                    .any(|e| e.id == rt.id && e.amount == 0 && e.output == FUNDING_VOUT)
+                    || (allocated == 0 && rs.pointer == Some(FUNDING_VOUT));
+                ensure!(
+                    allocated == cap_subunits || sends_all_to_contract,
+                    "funding runestone allocates {allocated} subunits of {} to F:0, expected {cap_subunits}",
+                    rt.id
+                );
+            }
+            Some(Artifact::Cenotaph(flaws)) => {
+                bail!("funding transaction is a Runes cenotaph: {flaws:?}");
+            }
+            None => {
+                bail!("runes funding transaction is missing a Runestone");
+            }
+        }
+    }
     Ok(())
 }
 fn check_key_spend(funding: &Transaction, index: usize, prevouts: &[TxOut]) -> Result<()> {
@@ -1019,7 +1079,7 @@ impl Holder {
             close: s.close,
             setup: s.setup,
         };
-        check_deposit(&open, &s.quote.graph, &s.quote.fees)?;
+        check_deposit_for(&open, &s.quote.graph, &s.quote.fees, s.quote.rune)?;
         let h = Self {
             id,
             keys,
@@ -1804,7 +1864,7 @@ impl Hub {
                             .context("no opening bounds")?
                             .check(&o.wanted, ctx.tip)?;
                         self.quote.check(self.quote.chain.checkpoint.profile())?;
-                        check_deposit(&o, &self.quote.graph, &self.quote.fees)?;
+                        check_deposit_for(&o, &self.quote.graph, &self.quote.fees, self.quote.rune)?;
                         let b = offer(
                             &self.quote,
                             m.id,
@@ -2146,6 +2206,7 @@ pub mod testing {
                 script: close.script.to_bytes(),
                 fee: close.fee,
             },
+            rune: None,
         })
         .unwrap()
     }

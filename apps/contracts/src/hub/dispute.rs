@@ -3025,9 +3025,14 @@ impl Openings {
         }
         let key = &hub.keys().party.payment;
         let rate = self.fee_rate().await;
+        let is_runes = o.base.parts().rune.is_some();
         let probe = |rate| {
             let to = dispute::fee_script(key)?;
-            dispute::sweep_owned(&left, &[], key, &wire, to, rate)
+            if is_runes {
+                dispute::sweep_owned_runes(&left, &[], key, &wire, to, rate)
+            } else {
+                dispute::sweep_owned(&left, &[], key, &wire, to, rate)
+            }
         };
         let Some(first) = self
             .worth_sweeping(id, hub, o, (paid_at, tip), &left, rate, probe)
@@ -3040,7 +3045,12 @@ impl Openings {
             return Ok(Played::Idle);
         }
         let to = self.payout_script().await?;
-        let Some(sweep) = dispute::sweep_owned(&left, &[], key, &wire, to, rate)? else {
+        let sweep = if is_runes {
+            dispute::sweep_owned_runes(&left, &[], key, &wire, to, rate)?
+        } else {
+            dispute::sweep_owned(&left, &[], key, &wire, to, rate)?
+        };
+        let Some(sweep) = sweep else {
             return Ok(Played::Idle);
         };
         // Its inputs' waits may not be over: the node says so, and the next
@@ -4354,9 +4364,7 @@ fn fold_fee(fold: &lichen_contract::Fold, rate: FeeRate) -> Result<Amount> {
 /// the fee is taken (its output is the last, after hers if she has one).
 fn pays_hub(o: &HubOpening, tx: &Transaction) -> bool {
     let hub = &o.babe.core().pubs[1].payout_spk;
-    tx.output
-        .last()
-        .is_some_and(|out| out.script_pubkey == *hub)
+    tx.output.iter().any(|out| out.script_pubkey == *hub)
 }
 
 /// A coin's spend as `seen` before, if the chain still has the block it was

@@ -469,7 +469,13 @@ impl Openings {
                     let hers = u64::from(p.graph.deposit_units) * p.graph.unit_sats;
                     let lent = u64::from(p.cap).saturating_sub(hers);
                     self.lends(&id, u32::try_from(lent).unwrap_or(u32::MAX))?;
-                    let funded = self.fund(deposit, &coin, outputs).await;
+                    let funded = match p.rune {
+                        Some(rt) => {
+                            let pool = p.pool().map_err(Refused::unavailable)?;
+                            self.fund_runes(deposit, &coin, outputs, rt, pool).await
+                        }
+                        None => self.fund(deposit, &coin, outputs).await,
+                    };
                     let (funding, prevouts) = funded.map_err(Refused::unavailable)?;
                     let coins: Vec<OutPoint> = funding
                         .input

@@ -60,9 +60,10 @@ use lichen_btc::taptree::{Leaf, TapTree};
 use lichen_btc::tx::{build_spend, Timelock};
 use lichen_btc::witness::tapscript_witness;
 use lichen_contract::payout::Word;
+use licash::rune::{Artifact, Edict, RuneTerms, Runestone};
 use lichen_contract::{
-    anchor_tree, payout_less_signed, wots_shape, ContractParams, Core, PartyPubKeys, Presign, Role,
-    Terms, POST_CSV,
+    anchor_tree, payout_bit_tree, payout_less_signed, wots_shape, ContractParams, Core,
+    PartyPubKeys, Presign, Role, Terms, POST_CSV,
 };
 use lichen_wots::{WotsParams, WotsPublic, WotsSig};
 use std::sync::Arc;
@@ -244,9 +245,15 @@ pub fn party_pub(p: &Party) -> Result<PartyPubKeys> {
 /// cap past the binary outputs ([`Parts::rest`]).
 pub fn terms(p: &Parts) -> Result<Terms> {
     let g = &p.graph;
+    // For Runes contracts, `V_max` lives in the Runes ledger while the contract
+    // UTXO locks only BTC reserves (for link floors and 330-sat bit carriers).
+    let unit = match p.rune {
+        Some(_) => Amount::ZERO,
+        None => Amount::from_sat(g.unit_sats),
+    };
     Ok(Terms {
         id: g.id,
-        unit: Amount::from_sat(g.unit_sats),
+        unit,
         bits: g.bits.into(),
         low_bits: g.low_bits.into(),
         deposit: g.deposit_units,
@@ -372,6 +379,7 @@ pub fn build(base: &Base, holder: &HolderPub, hub: &HubPub, hmsg: Vec<Hash>) -> 
             claim_key: XOnlyPublicKey::from_slice(&p.claim_key)?,
             hub_b: hub.b_key.clone(),
             windows,
+            rune: p.rune,
         },
         Tail {
             pi1,
@@ -416,6 +424,8 @@ pub struct Spec {
     /// read it).
     pub hub_b: WotsPublic,
     pub windows: Windows,
+    /// Optional Runes collateral terms (`None` for native BTC).
+    pub rune: Option<RuneTerms>,
 }
 
 impl Spec {
@@ -483,6 +493,84 @@ impl Spec {
     }
 }
 
+impl Spec {
+    /// Build terminal payout outputs for a Runes contract:
+    /// - `vout 0..N-1`: `dust` (330 sat) P2TR bit outputs carrying `unit_subunits * bit_units(i)` Runes
+    /// - `vout N`: Hub BTC remainder output (`pointer = Some(N)` catches any unallocated Runes)
+    /// - `vout N+1`: `0 sat` `OP_RETURN OP_13 <Runestone>` verified cenotaph-free via `Runestone::decipher`.
+    fn pay_runes(
+        &self,
+        rune: RuneTerms,
+        b_key: &WotsPublic,
+        signer: Role,
+        available: Amount,
+    ) -> Result<Vec<TxOut>> {
+        let payout = self.terms.payout();
+        payout.check()?;
+        let ctx = self.view().ctx();
+        let dust = self.params.dust;
+        let paid_bits: Vec<u32> = payout.paid_bits().collect();
+        let bits_btc = dust
+            .checked_mul(paid_bits.len() as u64)
+            .context("runes bit carrier BTC overflow")?;
+        let remainder = available
+            .checked_sub(bits_btc)
+            .context("available BTC below runes bit carriers")?;
+        ensure!(
+            remainder >= dust,
+            "hub remainder BTC {remainder} is below dust {dust}"
+        );
+
+        let mut outs: Vec<TxOut> = paid_bits
+            .iter()
+            .map(|&i| {
+                Ok(TxOut {
+                    value: dust,
+                    script_pubkey: payout_bit_tree(&ctx, &self.terms, i, b_key, signer)?
+                        .script_pubkey(),
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        let hub_vout = outs.len() as u32;
+        outs.push(TxOut {
+            value: remainder,
+            script_pubkey: ctx.key(Role::Hub).payout_spk.clone(),
+        });
+
+        let mut edicts = Vec::with_capacity(paid_bits.len());
+        for (vout, &bit) in paid_bits.iter().enumerate() {
+            let amount = u128::from(payout.bit_units(bit))
+                .checked_mul(rune.unit_subunits)
+                .context("runes bit edict overflow")?;
+            edicts.push(Edict {
+                id: rune.id,
+                amount,
+                output: vout as u32,
+            });
+        }
+        let rs = Runestone {
+            edicts,
+            pointer: Some(hub_vout),
+        };
+        outs.push(rs.to_txout());
+
+        let check_tx = Transaction {
+            version: lichen_btc::bitcoin::transaction::Version::TWO,
+            lock_time: lichen_btc::bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: outs.clone(),
+        };
+        match Runestone::decipher(&check_tx) {
+            Some(Artifact::Runestone(decoded)) => {
+                ensure!(decoded == rs, "payout runestone roundtrip mismatch");
+            }
+            other => bail!("payout runestone failed verification: {other:?}"),
+        }
+        Ok(outs)
+    }
+}
+
 impl Front for Spec {
     fn core(&self) -> Core<'_> {
         self.view()
@@ -544,6 +632,16 @@ impl Front for Spec {
     }
 
     fn pay(&self, which: Payout, available: Amount) -> Result<Vec<TxOut>> {
+        if let Some(rune) = self.rune {
+            return match which {
+                Payout::Hub => Ok(self.view().pay_hub(available)),
+                Payout::User | RETURNED => {
+                    self.pay_runes(rune, &self.b_key, Role::User, available)
+                }
+                REDUCED => self.pay_runes(rune, &self.hub_b, Role::Hub, available),
+                Payout::Other(other) => bail!("no payout {other}"),
+            };
+        }
         match which {
             Payout::User => self.view().pay_alice(&self.b_key, available),
             Payout::Hub => Ok(self.view().pay_hub(available)),
@@ -638,6 +736,9 @@ impl HubProves {
     pub fn value(&self) -> Amount {
         self.graph.value()
     }
+    pub fn rune(&self) -> Option<licash::rune::RuneTerms> {
+        self.spec.rune
+    }
     /// The kept instances' hashlocks, the holder's.
     pub fn hmsg(&self) -> &[Hash] {
         &self.graph.tail.hmsg
@@ -692,6 +793,34 @@ impl HubProves {
                     .is_some_and(|o| o.value == SLOT),
                 "{name}'s slot at the statement's vout"
             );
+        }
+        if self.spec.rune.is_some() {
+            for p in &set {
+                let intermediate = matches!(
+                    p.name.as_str(),
+                    "default" | "request" | "respond" | "contest" | "assert" | "challenge_assert"
+                );
+                if intermediate {
+                    ensure!(
+                        Runestone::decipher(&p.tx).is_none(),
+                        "{} must not carry a Runestone",
+                        p.name
+                    );
+                    ensure!(
+                        p.tx.output
+                            .first()
+                            .is_some_and(|o| !o.script_pubkey.is_op_return()),
+                        "{}: vout 0 must be a non-OP_RETURN output for Runes pass-through",
+                        p.name
+                    );
+                } else {
+                    ensure!(
+                        !matches!(Runestone::decipher(&p.tx), Some(Artifact::Cenotaph(_))),
+                        "{} produced a cenotaph Runestone",
+                        p.name
+                    );
+                }
+            }
         }
         Ok(set)
     }
@@ -1146,5 +1275,114 @@ mod tests {
                 success.prevout.value - w.prevout.value
             );
         }
+    }
+
+    /// A Runes contract locks only reserves in BTC (zero BTC pool), emits
+    /// 330-sat bit carrier outputs plus a valid non-cenotaph Runestone on every
+    /// payout terminal, routes 100% of Runes along vout 0 on every intermediate
+    /// link and `default`, and consolidates Alice's 1-bit Runes outputs via
+    /// `sweep_owned_runes` without dropping 330-sat outputs.
+    #[test]
+    fn runes_graph_presigns_simulates_and_sweeps_without_burn() {
+        use std::collections::BTreeMap;
+        use licash::rune::{Artifact, RuneId, RuneTerms, Runestone};
+        use lichen_contract::{payout::Word, Role};
+
+        let id = [9u8; 32];
+        let mut parts = crate::opening::testing::base_at(&id, licash::recovery::RUNES_FROM)
+            .parts()
+            .clone();
+        let rune = RuneTerms {
+            id: RuneId::new(194, 2).unwrap(),
+            unit_subunits: 100, // 1 unit = 100 subunits (e.g. 2 divisibility)
+        };
+        parts.cap = 1000;
+        parts.graph.bits = 10;
+        parts.graph.low_bits = 0; // Runes allows bit-level precision down to 2^0 = 1 unit
+        parts.graph.deposit_units = 12;
+        parts.graph.reserve_alice = 0;
+        parts.graph.reserve_hub = 100_000;
+        parts.rune = Some(rune);
+        let base = licash::base::Base::new(parts).unwrap();
+
+        let holder_keys = HolderKeys::derive(&[1; 32], &id);
+        let hub_keys = HubKeys::for_graph(&[2; 32], licash::recovery::RUNES_FROM);
+        let babe = build(&base, &holder_keys.public(), &hub_keys.public(), draft_hmsg(2)).unwrap();
+
+        // Contract output locks ONLY reserves in BTC (no BTC pool lockup!).
+        assert_eq!(babe.core().value(), Amount::from_sat(100_000));
+        assert_eq!(babe.rune(), Some(rune));
+
+        let set = babe.presign(OutPoint::null()).unwrap();
+        let named = |name: &str| set.iter().find(|p| p.name == name).unwrap();
+
+        // Every intermediate link and `default` has no Runestone (100% Runes -> vout 0).
+        for link_name in ["default", "request", "respond", "contest", "assert", "challenge_assert"] {
+            let p = named(link_name);
+            assert!(Runestone::decipher(&p.tx).is_none(), "{link_name} had unexpected runestone");
+            assert!(!p.tx.output[0].script_pubkey.is_op_return(), "{link_name} vout 0 is OP_RETURN");
+        }
+
+        // Simulate Runestone on `request_timeout` (10 bits -> 10 bit outputs + hub BTC remainder + OP_RETURN).
+        let cap_subunits = rune.subunits(base.parts().pool().unwrap()).unwrap();
+        let mut input_runes = BTreeMap::new();
+        input_runes.insert(rune.id, cap_subunits);
+
+        for term_name in ["request_timeout", "respond_timeout", "contest_timeout", "success", "failure"] {
+            let p = named(term_name);
+            let rs = match Runestone::decipher(&p.tx) {
+                Some(Artifact::Runestone(rs)) => rs,
+                other => panic!("{term_name} expected Runestone, got {other:?}"),
+            };
+            let out_alloc = Runestone::simulate(&p.tx, &input_runes).unwrap();
+            // Zero burn: sum across all outputs equals exact input_runes!
+            let total_out: u128 = out_alloc
+                .iter()
+                .filter_map(|m| m.get(&rune.id).copied())
+                .sum();
+            assert_eq!(total_out, cap_subunits, "{term_name} burned or created runes");
+            // Each bit i in 0..10 gets 2^i * unit_subunits at vout i (330 sat carrier).
+            for bit in 0u32..10 {
+                assert_eq!(p.tx.output[bit as usize].value, Amount::from_sat(330));
+                assert_eq!(
+                    out_alloc.get(bit as usize).and_then(|m| m.get(&rune.id).copied()),
+                    Some((1u128 << bit) * rune.unit_subunits),
+                    "{term_name} bit {bit}"
+                );
+            }
+        }
+
+        // Test `Core::owned` + `sweep_owned_runes` for Alice claiming b = 373 units (0b01_0111_0101 = 6 set bits).
+        let rt = named("request_timeout");
+        let b_val: u32 = 373;
+        let word = Word::new(b_val);
+        let owned = babe
+            .core()
+            .owned(&rt.tx, &holder_keys.public().b_key, Role::User, word, Role::User)
+            .unwrap();
+        assert_eq!(owned.len(), b_val.count_ones() as usize);
+        let wire = HubProves::b_wire(&holder_keys.b.sign(&b_val.to_be_bytes()).unwrap());
+        let to = holder_keys.party.public().payout_spk.clone();
+        // Fund sweep with a BTC-only fee coin owned by Alice's payment key.
+        let fee_spk = crate::dispute::fee_script(&holder_keys.party.payment).unwrap();
+        let fee_coin = (
+            OutPoint { txid: <lichen_btc::bitcoin::Txid as lichen_btc::bitcoin::hashes::Hash>::from_byte_array([7; 32]), vout: 1 },
+            TxOut { value: Amount::from_sat(10_000), script_pubkey: fee_spk },
+        );
+        let sweep = crate::dispute::sweep_owned_runes(
+            &owned,
+            &[fee_coin],
+            &holder_keys.party.payment,
+            &wire,
+            to.clone(),
+            lichen_btc::bitcoin::FeeRate::from_sat_per_vb_u32(2),
+        )
+        .unwrap()
+        .expect("runes sweep must succeed");
+        // All 6 bit outputs + 1 fee coin are spent, consolidated into 1 output at vout 0 (no Runestone needed!).
+        assert_eq!(sweep.input.len(), 6 + 1);
+        assert_eq!(sweep.output.len(), 1);
+        assert_eq!(sweep.output[0].script_pubkey, to);
+        assert!(Runestone::decipher(&sweep).is_none());
     }
 }

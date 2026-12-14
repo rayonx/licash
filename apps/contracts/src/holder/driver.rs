@@ -462,6 +462,18 @@ impl<T: Transport, C: Chain> Driver<'_, T, C> {
                     prevouts,
                     inputs,
                 } => {
+                    #[cfg(feature = "node")]
+                    if let Some(base) = self.holder.as_ref().and_then(|h| h.base()) {
+                        if let Some(rt) = base.parts().rune {
+                            if let Ok(ord_url) = std::env::var("LICASH_ORD_URL") {
+                                if !ord_url.trim().is_empty() {
+                                    let ord = crate::ord::OrdClient::new(ord_url)?;
+                                    let pool = base.parts().pool()?;
+                                    ord.verify_funding(&funding, rt, pool).await?;
+                                }
+                            }
+                        }
+                    }
                     let mut signed = funding;
                     for index in inputs {
                         signed = self.wallet.sign_input(&signed, &prevouts, index)?;

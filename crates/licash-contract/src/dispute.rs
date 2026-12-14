@@ -955,8 +955,153 @@ pub fn sweep_owned(
     to: ScriptBuf,
     rate: FeeRate,
 ) -> Result<Option<Transaction>> {
+    sweep_owned_inner(owned, coins, key, wire, to, rate, true)
+}
+
+/// Sweep `owned` outputs of a Runes payout: never drops 330-sat bit outputs
+/// for low BTC value; combines all owned bit outputs with BTC-only fee `coins`
+/// and consolidates 100% of Runes onto `vout = 0` (`to`, no Runestone).
+pub fn sweep_owned_runes(
+    owned: &[Owned],
+    coins: &[(OutPoint, TxOut)],
+    key: &Keypair,
+    wire: &[Vec<u8>],
+    to: ScriptBuf,
+    rate: FeeRate,
+) -> Result<Option<Transaction>> {
+    sweep_owned_inner(owned, coins, key, wire, to, rate, false)
+}
+
+/// Like [`sweep_owned_runes`], plus optional extra wallet BTC-only fee inputs
+/// signed once on the final transaction by `sign_extra(tx, prevouts, index)`.
+///
+/// Places all consolidated Runes on `vout 0` (via Runes default allocation to
+/// the first non-OP_RETURN output). When `extra` is non-empty and leftover BTC
+/// above `fee` is at least `2 * dust`, emits a `dust`-sat Runes carrier at
+/// `vout 0` and a clean BTC-only change output at `vout 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_owned_runes_with_fee(
+    owned: &[Owned],
+    coins: &[(OutPoint, TxOut)],
+    extra: &[(OutPoint, TxOut)],
+    key: &Keypair,
+    wire: &[Vec<u8>],
+    to: ScriptBuf,
+    rate: FeeRate,
+    mut sign_extra: impl FnMut(&Transaction, &[TxOut], usize) -> Result<lichen_btc::bitcoin::Witness>,
+) -> Result<Option<Transaction>> {
+    ensure!(
+        !owned.is_empty() || !coins.is_empty(),
+        "no owned outputs"
+    );
+    let prevouts: Vec<_> = (owned.iter().map(|o| o.out.clone()))
+        .chain(coins.iter().map(|(_, out)| out.clone()))
+        .chain(extra.iter().map(|(_, out)| out.clone()))
+        .collect();
+    let total = prevouts.iter().try_fold(Amount::ZERO, |s, o| {
+        s.checked_add(o.value).context("sweep overflow")
+    })?;
+    let inputs: Vec<_> = (owned.iter().map(|o| (o.op, o.sequence)))
+        .chain(
+            coins
+                .iter()
+                .map(|(op, _)| (*op, Sequence::ENABLE_RBF_NO_LOCKTIME)),
+        )
+        .chain(
+            extra
+                .iter()
+                .map(|(op, _)| (*op, Sequence::ENABLE_RBF_NO_LOCKTIME)),
+        )
+        .collect();
+    let dust = to.minimal_non_dust();
+    let split = !extra.is_empty() && total >= dust + dust;
+    let initial_outputs = if split {
+        vec![
+            TxOut {
+                value: dust,
+                script_pubkey: to.clone(),
+            },
+            TxOut {
+                value: total - dust,
+                script_pubkey: to.clone(),
+            },
+        ]
+    } else {
+        vec![TxOut {
+            value: total,
+            script_pubkey: to.clone(),
+        }]
+    };
+    let mut tx = build_tx(&inputs, initial_outputs, LockTime::ZERO);
+    // Pass 1 (sizing): real witnesses for contract inputs, exact 64-byte dummy
+    // key-path Schnorr witness for each wallet extra input.
+    for (i, o) in owned.iter().enumerate() {
+        tx.input[i].witness = o.witness(&tx, i, &prevouts, key, wire)?;
+    }
+    let extra_start = owned.len() + coins.len();
+    for i in owned.len()..extra_start {
+        sign_fee_input(key, &mut tx, i, &prevouts)?;
+    }
+    for i in extra_start..tx.input.len() {
+        tx.input[i].witness = lichen_btc::bitcoin::Witness::from_slice(&[[0u8; 64]]);
+    }
+    let fee = rate
+        .fee_vb(tx.vsize() as u64)
+        .context("sweep fee overflow")?;
+    let Some(left) = total.checked_sub(fee).filter(|v| *v >= dust) else {
+        return Ok(None);
+    };
+    tx.output = if !extra.is_empty() && left >= dust + dust {
+        vec![
+            TxOut {
+                value: dust,
+                script_pubkey: to.clone(),
+            },
+            TxOut {
+                value: left - dust,
+                script_pubkey: to,
+            },
+        ]
+    } else {
+        vec![TxOut {
+            value: left,
+            script_pubkey: to,
+        }]
+    };
+    // Pass 2 (final signing): sign every input once against the final txid.
+    for inp in &mut tx.input {
+        inp.witness = lichen_btc::bitcoin::Witness::new();
+    }
+    let unsigned = tx.clone();
+    for (i, o) in owned.iter().enumerate() {
+        tx.input[i].witness = o.witness(&unsigned, i, &prevouts, key, wire)?;
+    }
+    for i in owned.len()..extra_start {
+        sign_fee_input(key, &mut tx, i, &prevouts)?;
+    }
+    for i in extra_start..tx.input.len() {
+        tx.input[i].witness = sign_extra(&unsigned, &prevouts, i)?;
+    }
+    Ok(Some(tx))
+}
+
+fn sweep_owned_inner(
+    owned: &[Owned],
+    coins: &[(OutPoint, TxOut)],
+    key: &Keypair,
+    wire: &[Vec<u8>],
+    to: ScriptBuf,
+    rate: FeeRate,
+    filter_btc_worth: bool,
+) -> Result<Option<Transaction>> {
     ensure!(!owned.is_empty() || !coins.is_empty(), "no owned outputs");
-    let owned = &worth_their_input(owned, key, wire, &to, rate)?[..];
+    let filtered;
+    let owned = if filter_btc_worth {
+        filtered = worth_their_input(owned, key, wire, &to, rate)?;
+        &filtered[..]
+    } else {
+        owned
+    };
     if owned.is_empty() && coins.is_empty() {
         return Ok(None);
     }

@@ -306,7 +306,7 @@ impl Holder {
                 && h.open.claim_key == h.keys.claim_key(),
             "state of another seed"
         );
-        check_deposit(&h.open, &h.quote.graph, &h.quote.fees)?;
+        check_deposit_for(&h.open, &h.quote.graph, &h.quote.fees, h.quote.rune)?;
         if phase < Phase::Funded {
             h.quote.check(h.checkpoint.profile())?;
         }
@@ -519,7 +519,7 @@ impl Hub {
             .map(|b| ScriptBuf::from_bytes(b.parts().parties[1].payout_script.clone()));
         if let Some(open) = &h.open {
             same_kind(open.mock, ctx)?;
-            check_deposit(open, &h.quote.graph, &h.quote.fees)?;
+            check_deposit_for(open, &h.quote.graph, &h.quote.fees, h.quote.rune)?;
             let ctx = stored_context(h.base(), phase >= HubPhase::Signed, ctx);
             let expected = offer(
                 &h.quote,

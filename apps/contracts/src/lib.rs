@@ -35,7 +35,7 @@
 //! Esplora API as the holder's chain: a wallet bringing its own chain, as
 //! a phone's light client, goes without.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 use hex_literal::hex;
 use licash::spend::ChainProfile;
 use licash::value::PublicProof;
@@ -43,6 +43,8 @@ use licash_contract::opening::{Bounds, Quote, Trust};
 use licash_contract::wire::{Reader, Writer};
 
 pub mod holder;
+#[cfg(feature = "node")]
+pub mod ord;
 #[cfg(feature = "node")]
 pub mod hub;
 pub mod setup;
@@ -354,7 +356,60 @@ pub(crate) fn fold(
         txid: funding.compute_txid(),
         vout: 0,
     };
-    babe.core().fold(&babe.tree()?, contract, b, fee)
+    let Some(rt) = babe.rune() else {
+        return babe.core().fold(&babe.tree()?, contract, b, fee);
+    };
+    // Runes cooperative close: `b.to_sat()` carries the claimed Rune units.
+    // At b == 0, pay 100% of BTC remainder (and all Runes via default allocation)
+    // to the hub at vout 0 with no Runestone.
+    let mut fold = babe
+        .core()
+        .fold(&babe.tree()?, contract, bitcoin::Amount::ZERO, fee)?;
+    if b == bitcoin::Amount::ZERO {
+        return Ok(fold);
+    }
+    let b_units = u32::try_from(b.to_sat()).context("runes fold units overflow")?;
+    let b_subunits = rt.subunits(b_units)?;
+    let dust = babe.core().params.dust;
+    let hub_btc = fold
+        .prevout
+        .value
+        .checked_sub(dust)
+        .and_then(|v| v.checked_sub(fee))
+        .context("runes fold fee exceeds contract BTC reserve")?;
+    ensure!(
+        hub_btc >= dust,
+        "runes fold hub remainder {} sat below dust {} sat",
+        hub_btc.to_sat(),
+        dust.to_sat()
+    );
+    let rs = licash::rune::Runestone {
+        edicts: vec![licash::rune::Edict {
+            id: rt.id,
+            amount: b_subunits,
+            output: 0,
+        }],
+        pointer: Some(1),
+    };
+    fold.tx.output = vec![
+        bitcoin::TxOut {
+            value: dust,
+            script_pubkey: babe.core().pubs[0].payout_spk.clone(),
+        },
+        bitcoin::TxOut {
+            value: hub_btc,
+            script_pubkey: babe.core().pubs[1].payout_spk.clone(),
+        },
+        rs.to_txout(),
+    ];
+    ensure!(
+        matches!(
+            licash::rune::Runestone::decipher(&fold.tx),
+            Some(licash::rune::Artifact::Runestone(_))
+        ),
+        "runes fold produced invalid Runestone"
+    );
+    Ok(fold)
 }
 
 /// The size of `fold` once signed, in vbytes: one key-path signature its

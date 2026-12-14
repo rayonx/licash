@@ -46,9 +46,18 @@ const TERMINAL_MARGIN: u64 = 2;
 /// sat for each sat/vB of the rate it was made at. Its payout pays an
 /// output for each of the graph's bits from `low_bits`, and one of a rest,
 /// counted whether the cap has one or not (the graph's terms do not say).
+/// Conservative upper bound (in vB) for a terminal Runestone `OP_RETURN`
+/// carrying binary-bit edicts plus a pointer for Runes contracts.
+const RUNESTONE_VSIZE: u64 = 120;
+
 pub fn terminal_vsize(g: &GraphTerms) -> u64 {
     let outputs = u64::from(g.bits.saturating_sub(g.low_bits)) + 1;
-    TERMINAL_MARGIN * (TERMINAL_FIXED_VSIZE + PAYOUT_OUTPUT_VSIZE * outputs)
+    let runestone = if licash::recovery::runes(g.id) {
+        RUNESTONE_VSIZE
+    } else {
+        0
+    };
+    TERMINAL_MARGIN * (TERMINAL_FIXED_VSIZE + PAYOUT_OUTPUT_VSIZE * outputs + runestone)
 }
 
 /// The value of R's anchor, which P spends.

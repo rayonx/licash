@@ -3747,6 +3747,7 @@ dependencies = [
  "lichen-btc",
  "lichen-contract",
  "rand_core 0.6.4",
+ "reqwest",
  "rusqlite",
  "rustix",
  "serde",

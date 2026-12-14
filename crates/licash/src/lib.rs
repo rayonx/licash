@@ -29,6 +29,7 @@ pub mod recovery;
 pub mod release;
 pub mod request;
 pub mod route;
+pub mod rune;
 pub mod source;
 pub mod spend;
 pub mod value;

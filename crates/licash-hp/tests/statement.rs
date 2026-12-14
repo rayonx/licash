@@ -134,6 +134,7 @@ fn base_with(keyset: Keyset, nonce: u8, id: u32, checkpoint: Checkpoint) -> Base
                 fee: 1_000,
             },
         },
+        rune: None,
     })
     .unwrap()
 }

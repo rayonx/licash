@@ -182,6 +182,7 @@ fn parts() -> Parts {
             script: vec![0x51, 0x20, 3, 3, 3],
             fee: 1_000,
         },
+        rune: None,
     }
 }
 
@@ -570,4 +571,47 @@ fn a_cap_past_the_graphs_bits_is_paid_by_a_rest() {
     assert!(Base::new(p.clone()).is_err());
     p.graph.bits = 32;
     assert_eq!(Base::new(p).unwrap().parts().rest().unwrap(), 0);
+}
+
+
+#[test]
+fn runes_base_roundtrips_and_allows_low_bits_zero() {
+    use licash::rune::{RuneId, RuneTerms};
+
+    let mut p = parts();
+    p.graph.id = licash::recovery::RUNES_FROM;
+    p.graph.low_bits = 0;
+    p.graph.bits = 16;
+    p.cap = 65_535;
+    p.graph.deposit_units = 100;
+    p.graph.reserve_alice = 0;
+    p.graph.reserve_hub = 100_000;
+    p.close = Close {
+        script: vec![],
+        fee: 0,
+    };
+    let rune = RuneTerms {
+        id: RuneId::new(194, 1).unwrap(),
+        unit_subunits: 1,
+    };
+    p.rune = Some(rune);
+
+    let base = Base::new(p.clone()).unwrap();
+    assert_eq!(base.parts().graph_value().unwrap(), 100_000);
+    assert_eq!(base.parts().paid_outputs().unwrap(), 16);
+    let bytes = base.to_bytes();
+    assert_eq!(&bytes[..12], b"LICASH-RUNE\x01");
+    let restored = Base::from_bytes(&bytes).unwrap();
+    assert_eq!(restored.parts().rune, Some(rune));
+    assert_eq!(restored.digest(), base.digest());
+
+    // Pre-RUNES_FROM graph id rejects RuneTerms
+    let mut bad = p.clone();
+    bad.graph.id = licash::recovery::RUNES_FROM - 1;
+    assert!(Base::new(bad).is_err());
+
+    // Hub reserve too small to carry 16 * 330 + 330 BTC outputs is rejected
+    let mut small = p;
+    small.graph.reserve_hub = 5_000;
+    assert!(Base::new(small).is_err());
 }

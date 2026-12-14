@@ -16,6 +16,7 @@ use crate::{
     chain::{Checkpoint, OutPoint},
     crypto,
     note::Keyset,
+    rune::{RuneTerms, RUNE_TERMS_BYTES},
     Error,
 };
 
@@ -26,6 +27,8 @@ use crate::{
 const BASE_FORM: u8 = 8;
 /// The Base's tag and digest domain ([`BASE_FORM`] last).
 const BASE_TAG: &[u8] = b"LICASH-BASE\x08";
+/// The Base's tag when carrying Runes terms (distinct from upstream `LICASH-BASE` forms).
+const BASE_TAG_RUNES: &[u8] = b"LICASH-RUNE\x01";
 pub const MAX_BASE_BYTES: usize = 128_000;
 const MAX_MONEY: u64 = 2_100_000_000_000_000;
 /// The one graph a Base can name: Lichen's hub-proves graph, its
@@ -200,6 +203,8 @@ pub struct Parts {
     pub fees: Fees,
     /// Where her reserve returns by default.
     pub close: Close,
+    /// Optional Bitcoin Runes collateral terms (`None` for native BTC).
+    pub rune: Option<RuneTerms>,
 }
 
 impl Parts {
@@ -232,13 +237,29 @@ impl Parts {
             .ok_or_else(|| bad("native payout rest"))
     }
 
-    /// What the contract output locks: the pool and both reserves.
+    /// What BTC the contract output locks: the pool and both reserves for BTC
+    /// contracts, or both reserves alone (covering link floors and 330-sat bit
+    /// carrier outputs) for Runes contracts where the pool lives in the Runes ledger.
     pub fn graph_value(&self) -> Result<u64, Error> {
-        u64::from(self.pool()?)
+        let pool_btc = match self.rune {
+            Some(_) => {
+                // Still validate `pool()` / `rest()` dimensions.
+                let _ = self.pool()?;
+                0u64
+            }
+            None => u64::from(self.pool()?),
+        };
+        pool_btc
             .checked_add(self.graph.reserve_alice)
             .and_then(|sum| sum.checked_add(self.graph.reserve_hub))
             .filter(|sum| *sum <= MAX_MONEY)
             .ok_or_else(|| bad("native graph monetary range"))
+    }
+
+    /// Number of paid bit outputs (binary bits from `low_bits..bits`, plus `rest` if nonzero).
+    pub fn paid_outputs(&self) -> Result<u32, Error> {
+        let rest = self.rest()?;
+        Ok(u32::from(self.graph.bits - self.graph.low_bits) + u32::from(rest > 0))
     }
 }
 
@@ -326,10 +347,23 @@ impl Base {
         }
         // A cap past the binary outputs' is paid by a rest of a valid size.
         p.graph_value()?;
+        if let Some(rune) = p.rune {
+            if !crate::recovery::runes(g.id) {
+                return Err(bad("runes terms require graph id >= RUNES_FROM"));
+            }
+            rune.validate()?;
+            rune.subunits(p.pool()?)?;
+            let min_btc = u64::from(p.paid_outputs()? + 1)
+                .checked_mul(g.dust)
+                .ok_or_else(|| bad("runes bit carrier overflow"))?;
+            if g.reserve_hub < min_btc {
+                return Err(bad("hub reserve cannot cover runes bit carrier outputs"));
+            }
+        }
         let c = &p.chain;
         if g.unit_sats != 1
             || g.dust != 330
-            || (1u64 << g.low_bits) < g.dust
+            || (p.rune.is_none() && (1u64 << g.low_bits) < g.dust)
             || (!reserve_free && g.reserve_alice < g.dust)
             || g.reserve_hub < g.dust
             || g.to_self_delay == 0
@@ -401,7 +435,10 @@ impl Base {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let p = &self.0;
-        let mut bytes = BASE_TAG.to_vec();
+        let mut bytes = match p.rune {
+            Some(_) => BASE_TAG_RUNES.to_vec(),
+            None => BASE_TAG.to_vec(),
+        };
         bytes.extend(p.nonce);
         bytes.extend(p.claim_key);
         put_blob(&mut bytes, &p.keyset.to_bytes());
@@ -466,6 +503,9 @@ impl Base {
         bytes.extend(p.funded);
         put_blob(&mut bytes, &p.close.script);
         bytes.extend(p.close.fee.to_be_bytes());
+        if let Some(rune) = p.rune {
+            bytes.extend(rune.to_bytes());
+        }
         bytes
     }
 
@@ -475,7 +515,11 @@ impl Base {
         }
         let mut reader = Reader(bytes);
         let tag = reader.take(BASE_TAG.len())?;
-        if tag != BASE_TAG {
+        let has_rune = if tag == BASE_TAG {
+            false
+        } else if tag == BASE_TAG_RUNES {
+            true
+        } else {
             let (name, form) = tag.split_at(BASE_TAG.len() - 1);
             return Err(match (name == &BASE_TAG[..BASE_TAG.len() - 1], form[0]) {
                 (true, form) if form < BASE_FORM => bad(&format!(
@@ -486,7 +530,7 @@ impl Base {
                 }
                 _ => bad("native Base tag"),
             });
-        }
+        };
         let nonce = reader.array()?;
         let claim_key = reader.array()?;
         let keyset = Keyset::from_bytes(reader.blob(4_096)?)?;
@@ -554,6 +598,12 @@ impl Base {
             script: reader.blob(10_000)?.to_vec(),
             fee: reader.u64()?,
         };
+        let rune = if has_rune {
+            let raw: [u8; RUNE_TERMS_BYTES] = reader.array()?;
+            Some(RuneTerms::from_bytes(&raw)?)
+        } else {
+            None
+        };
         if !reader.0.is_empty() {
             return Err(bad("trailing native Base bytes"));
         }
@@ -572,6 +622,7 @@ impl Base {
             limits,
             fees,
             close,
+            rune,
         })
     }
 

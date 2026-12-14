@@ -329,6 +329,8 @@ pub struct Timing {
     own_setup_fee: Option<u64>,
     /// Whether these are the terms of such a contract ([`Timing::own_setup`]).
     own: bool,
+    /// Optional Bitcoin Runes collateral terms (`None` for native BTC).
+    rune: Option<licash::rune::RuneTerms>,
 }
 
 /// The most blocks of work a hub may ask for beyond its network's floor:
@@ -404,12 +406,26 @@ impl Timing {
             lending: Lending::default(),
             own_setup_fee: None,
             own: false,
+            rune: None,
         })
     }
 
     /// These terms, the hub lending its holders as much as `lending` says.
     pub fn with_lending(self, lending: Lending) -> Self {
         Self { lending, ..self }
+    }
+
+    /// These terms, collateralized by the Bitcoin Rune `rune`.
+    pub fn with_rune(self, rune: licash::rune::RuneTerms) -> Self {
+        Self {
+            rune: Some(rune),
+            ..self
+        }
+    }
+
+    /// The Bitcoin Rune collateral terms, if this hub quotes Runes contracts.
+    pub fn rune(&self) -> Option<licash::rune::RuneTerms> {
+        self.rune
     }
 
     /// These terms, quoting the graph before the slim one
@@ -610,6 +626,26 @@ impl Timing {
     /// to a cap ([`ROUNDING`]) whatever its lending. None if its wallet
     /// holds too little for its reserve: it opens none.
     pub fn lendable(&self, balance: Option<u64>, lent: u64) -> Option<u32> {
+        if self.rune.is_some() {
+            // For Runes contracts the BTC wallet only locks `reserve_hub` + fee margin;
+            // the pool collateral comes from confirmed Runic UTXOs checked via `ord`.
+            let reserve = self.on.reserve_hub.max(RESERVE_HUB);
+            if let Some(b) = balance {
+                b.checked_sub(reserve + FUNDING_MARGIN)?;
+            }
+            let cap_limit = u64::from(self.range.max_cap);
+            let lends = if self.lending.total > 0 && self.lending.per_contract > 0 {
+                self.lending
+                    .total
+                    .saturating_sub(lent)
+                    .min(u64::from(self.lending.per_contract))
+                    .max(u64::from(ROUNDING))
+                    .min(cap_limit)
+            } else {
+                cap_limit
+            };
+            return Some(u32::try_from(lends).unwrap_or(MAX_CAP));
+        }
         let left = self.lending.total.saturating_sub(lent);
         let lends = left.min(u64::from(self.lending.per_contract));
         let lends = lends.max(u64::from(ROUNDING)).min(u64::from(MAX_CAP));
@@ -774,6 +810,9 @@ impl Timing {
     /// reads it: [`Timing::with_before_slim`] is heeded under a mock program
     /// alone, where no fixture binds it, and ignored under a genuine one.
     pub(super) fn graph_id(&self) -> u32 {
+        if self.rune.is_some() {
+            return licash::recovery::RUNES_FROM;
+        }
         match crate::trust(self.profile) {
             Ok(t)
                 if t.point_locks
@@ -853,11 +892,15 @@ impl Timing {
                 id,
                 unit_sats: 1,
                 bits: bits.max(licash_api::payout_bits(CAP)),
-                low_bits: 9,
+                low_bits: if self.rune.is_some() { 0 } else { 9 },
                 deposit_units: funded,
                 close_height: 0,
                 reserve_alice: reserve_alice(id),
-                reserve_hub: self.on.reserve_hub,
+                reserve_hub: if self.rune.is_some() {
+                    self.on.reserve_hub.max(RESERVE_HUB)
+                } else {
+                    self.on.reserve_hub
+                },
                 to_self_delay: self.on.to_self_delay,
                 commit_fee: 1_000,
                 presign_fee: 1_000,
@@ -892,6 +935,7 @@ impl Timing {
                 max_rate_sat_per_kvb: MAX_RATE_SAT_PER_KVB,
                 opening_fee_quote: self.fee(cap, blocks, funded),
             },
+            rune: self.rune,
         }
     }
 }

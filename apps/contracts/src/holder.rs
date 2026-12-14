@@ -293,16 +293,54 @@ async fn open_once<T: Transport, C: Chain>(
     let dust = least_offer.quote.graph.dust;
     let least = ask.cap.unwrap_or(0);
     let free = free(wallet, &store)?;
-    let (coin, fitted) = match ask.deposit {
-        Some(named) => {
-            let coin = free.into_iter().find(|c| c.outpoint == named);
-            let coin = coin.with_context(|| format!("{named}: no coin free to deposit"))?;
-            let fitted = fit(&pricing, ask.blocks, coin.value, dust, least, ask.inbound)
-                .with_context(|| format!("{named}: {NO_FIT}"))?;
-            (coin, fitted)
+    let is_runes = least_offer.quote.rune.is_some();
+    let (coin, fitted) = if is_runes {
+        // For Runes contracts, Alice's deposit coin pays only the BTC opening fee
+        // (and optional reserve_alice == 0); the Rune pool is funded via `ord`.
+        let cap = ask
+            .cap
+            .unwrap_or(range.min_cap)
+            .clamp(range.min_cap, range.max_cap);
+        let funded_units: u32 = 1;
+        let needed_btc = range.price(cap, ask.blocks, funded_units).max(dust);
+        let matches_btc = |v: u64| v >= needed_btc && v - needed_btc < dust;
+        let coin = match ask.deposit {
+            Some(named) => free
+                .into_iter()
+                .find(|c| c.outpoint == named && matches_btc(c.value))
+                .with_context(|| {
+                    format!("{named}: runes deposit coin must hold {needed_btc}..{} sat", needed_btc + dust)
+                })?,
+            None => free
+                .into_iter()
+                .filter(|c| matches_btc(c.value))
+                .min_by_key(|c| c.value)
+                .with_context(|| {
+                    format!(
+                        "no free BTC coin of {needed_btc}..{} sat for runes opening fee",
+                        needed_btc + dust
+                    )
+                })?,
+        };
+        (
+            coin,
+            Fit {
+                cap,
+                funded: funded_units,
+            },
+        )
+    } else {
+        match ask.deposit {
+            Some(named) => {
+                let coin = free.into_iter().find(|c| c.outpoint == named);
+                let coin = coin.with_context(|| format!("{named}: no coin free to deposit"))?;
+                let fitted = fit(&pricing, ask.blocks, coin.value, dust, least, ask.inbound)
+                    .with_context(|| format!("{named}: {NO_FIT}"))?;
+                (coin, fitted)
+            }
+            None => smallest_fit(free, &pricing, ask.blocks, dust, least, ask.inbound)
+                .with_context(|| format!("no coin free to deposit: {NO_FIT}"))?,
         }
-        None => smallest_fit(free, &pricing, ask.blocks, dust, least, ask.inbound)
-            .with_context(|| format!("no coin free to deposit: {NO_FIT}"))?,
     };
     let chosen = (fitted.cap, ask.blocks);
     let setup = ask.setup.as_ref().map(|k| k.digest());
@@ -323,14 +361,21 @@ async fn open_once<T: Transport, C: Chain>(
     // Of a price she bounded, she chose it: the bound is hers.
     let reserve = offer.quote.graph.reserve_alice;
     let unbounded = ask.max_price == u64::MAX;
-    if let Some(why) = fees::costly(price, reserve, coin.value).filter(|_| sane && unbounded) {
+    if let Some(why) = fees::costly(price, reserve, coin.value)
+        .filter(|_| sane && unbounded && offer.quote.rune.is_none())
+    {
         bail!(
             "{hub}'s contract costs more than is sane, {why}: it opens only if asked all the same"
         );
     }
     let funded = u64::from(fitted.funded);
     // Quoted as she priced it: her coin is spent whole.
-    let left = coin.value.checked_sub(price + funded);
+    let needed_btc = if offer.quote.rune.is_some() {
+        price.max(dust)
+    } else {
+        price + funded
+    };
+    let left = coin.value.checked_sub(needed_btc);
     ensure!(
         left.is_some_and(|left| left < dust),
         "{hub} quotes {price} sat and her part of {funded} for a coin of {}, not what it \

@@ -192,6 +192,8 @@ pub struct Openings {
     /// The wallet new contracts pay the hub's share to, if another than
     /// `wallet` ([`Openings::pay_out_to`]).
     payout: std::sync::OnceLock<Source>,
+    /// Optional external `ord` indexer for Runes UTXO selection and verification.
+    ord: std::sync::OnceLock<crate::ord::OrdClient>,
     keyset: Keyset,
     trust: Trust,
     /// Its terms: set once, with the work they ask
@@ -499,6 +501,7 @@ impl Openings {
             source,
             wallet,
             payout: std::sync::OnceLock::new(),
+            ord: std::sync::OnceLock::new(),
             keyset,
             trust,
             timing: std::sync::RwLock::new(timing),
@@ -860,6 +863,24 @@ impl Openings {
         let mut timing = self.timing.write().unwrap_or_else(|e| e.into_inner());
         *timing = timing.with_windows(windows)?;
         Ok(())
+    }
+
+    /// Configure Bitcoin Runes collateral backed by an external `ord` server.
+    pub fn with_runes(
+        &self,
+        ord: crate::ord::OrdClient,
+        rune: licash::rune::RuneTerms,
+    ) -> Result<()> {
+        rune.validate()?;
+        let _ = self.ord.set(ord);
+        let mut timing = self.timing.write().unwrap_or_else(|e| e.into_inner());
+        *timing = timing.with_rune(rune);
+        Ok(())
+    }
+
+    /// Configured `ord` client, if Runes mode is enabled.
+    pub fn ord(&self) -> Option<&crate::ord::OrdClient> {
+        self.ord.get()
     }
 
     /// Lend holders as much as `lending` says, of the contracts opening
@@ -2597,6 +2618,7 @@ mod tests {
             source: source.clone(),
             wallet: source,
             payout: std::sync::OnceLock::new(),
+            ord: std::sync::OnceLock::new(),
             keyset,
             trust: crate::trust(profile).unwrap(),
             timing: std::sync::RwLock::new(Timing::of(profile, terms::RANGE).unwrap()),

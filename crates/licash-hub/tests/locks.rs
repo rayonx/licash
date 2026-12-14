@@ -1595,6 +1595,7 @@ fn tx_base(keyset: Keyset) -> licash::base::Base {
                 fee: 1_000,
             },
         },
+        rune: None,
     })
     .unwrap()
 }

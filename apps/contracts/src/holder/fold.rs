@@ -369,6 +369,11 @@ async fn close_once<T: Transport, C: Chain>(
 /// nothing and below dust, which Lichen's fold refuses ("for Alice is dust").
 /// Before the slim graph her reserve is above dust, so none is.
 fn unpayable(babe: &licash_contract::graph::HubProves, claim: Amount) -> Option<Amount> {
+    if babe.rune().is_some() {
+        // Runes folds always pay Alice via a 330-sat carrier output + Runestone,
+        // so any positive unit count (>= 1) is payable.
+        return None;
+    }
     let core = babe.core();
     let hers = claim + core.terms.reserve_alice;
     (hers > Amount::ZERO && hers < core.params.dust).then_some(core.params.dust)

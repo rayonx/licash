@@ -150,9 +150,21 @@ pub const TX_LOCK_FROM: u32 = 20;
 /// ([`Format::Tx`]). Otherwise judged as [`TX_LOCK_FROM`]'s.
 pub const POINT_LOCKS_FROM: u32 = 21;
 
+/// The first graph id whose contracts may carry Bitcoin Runes collateral
+/// (`Base.rune: Some(RuneTerms)`): every bit output holds `dust` sats as a
+/// Runes carrier (so `low_bits = 0` is allowed), terminal payouts split the
+/// Rune cap with a deterministic `OP_RETURN OP_13` Runestone, and intermediate
+/// links keep the contract at `vout = 0` with no Runestone.
+pub const RUNES_FROM: u32 = 22;
+
 /// Whether a contract of graph `id` reads point locks ([`POINT_LOCKS_FROM`]).
 pub fn point_locks(id: u32) -> bool {
     id >= POINT_LOCKS_FROM
+}
+
+/// Whether a contract of graph `id` supports Runes collateral ([`RUNES_FROM`]).
+pub fn runes(id: u32) -> bool {
+    id >= RUNES_FROM
 }
 
 /// Whether a contract of graph `id` reads transaction locks

@@ -311,6 +311,15 @@ impl Writer {
         }
         self.u64(q.fees.max_rate_sat_per_kvb);
         self.u64(q.fees.opening_fee_quote);
+        if licash::recovery::runes(g.id) {
+            match q.rune {
+                Some(rune) => {
+                    self.u8(1);
+                    self.bytes(&rune.to_bytes());
+                }
+                None => self.u8(0),
+            }
+        }
     }
 }
 
@@ -480,56 +489,76 @@ impl<'a> Reader<'a> {
             .collect()
     }
     pub fn quote(&mut self) -> Result<Quote> {
+        let keyset = Keyset::from_bytes(self.blob()?)?;
+        let cap = self.u32()?;
+        let graph = GraphTerms {
+            id: self.u32()?,
+            unit_sats: self.u64()?,
+            bits: self.u8()?,
+            low_bits: self.u8()?,
+            deposit_units: self.u32()?,
+            close_height: self.u32()?,
+            reserve_alice: self.u64()?,
+            reserve_hub: self.u64()?,
+            to_self_delay: self.u16()?,
+            commit_fee: self.u64()?,
+            presign_fee: self.u64()?,
+            dust: self.u64()?,
+            delta: self.u16()?,
+            delta_prime: self.u16()?,
+            deadline_margin: self.u32()?,
+            request_height: self.u32()?,
+            response_window: self.u16()?,
+            publication_window: self.u16()?,
+            contest_window: self.u16()?,
+            assert_window: self.u16()?,
+            challenge_window: self.u16()?,
+            answer_window: self.u16()?,
+        };
+        let recipe = Recipe {
+            graph_version: self.u32()?,
+            program: self.array()?,
+            setup: self.array()?,
+            instances: self.u16()?,
+            kept: self.u16()?,
+        };
+        let chain = ChainTerms {
+            checkpoint: Checkpoint::from_bytes(self.blob()?)?,
+            funding_depth: self.u32()?,
+            work_depth: self.u32()?,
+            max_headers: self.u32()?,
+        };
+        let limits = Limits {
+            max_transaction_bytes: self.u32()?,
+            max_publication_bytes: self.u32()?,
+            max_authorizations: self.u32()?,
+            max_source_inputs: self.u32()?,
+        };
+        let fees = Fees {
+            max_rate_sat_per_kvb: self.u64()?,
+            opening_fee_quote: self.u64()?,
+        };
+        let rune = if licash::recovery::runes(graph.id) {
+            match self.u8()? {
+                0 => None,
+                1 => {
+                    let raw: [u8; licash::rune::RUNE_TERMS_BYTES] = self.array()?;
+                    Some(licash::rune::RuneTerms::from_bytes(&raw)?)
+                }
+                other => anyhow::bail!("invalid quote rune flag {other}"),
+            }
+        } else {
+            None
+        };
         Ok(Quote {
-            keyset: Keyset::from_bytes(self.blob()?)?,
-            cap: self.u32()?,
-            graph: GraphTerms {
-                id: self.u32()?,
-                unit_sats: self.u64()?,
-                bits: self.u8()?,
-                low_bits: self.u8()?,
-                deposit_units: self.u32()?,
-                close_height: self.u32()?,
-                reserve_alice: self.u64()?,
-                reserve_hub: self.u64()?,
-                to_self_delay: self.u16()?,
-                commit_fee: self.u64()?,
-                presign_fee: self.u64()?,
-                dust: self.u64()?,
-                delta: self.u16()?,
-                delta_prime: self.u16()?,
-                deadline_margin: self.u32()?,
-                request_height: self.u32()?,
-                response_window: self.u16()?,
-                publication_window: self.u16()?,
-                contest_window: self.u16()?,
-                assert_window: self.u16()?,
-                challenge_window: self.u16()?,
-                answer_window: self.u16()?,
-            },
-            recipe: Recipe {
-                graph_version: self.u32()?,
-                program: self.array()?,
-                setup: self.array()?,
-                instances: self.u16()?,
-                kept: self.u16()?,
-            },
-            chain: ChainTerms {
-                checkpoint: Checkpoint::from_bytes(self.blob()?)?,
-                funding_depth: self.u32()?,
-                work_depth: self.u32()?,
-                max_headers: self.u32()?,
-            },
-            limits: Limits {
-                max_transaction_bytes: self.u32()?,
-                max_publication_bytes: self.u32()?,
-                max_authorizations: self.u32()?,
-                max_source_inputs: self.u32()?,
-            },
-            fees: Fees {
-                max_rate_sat_per_kvb: self.u64()?,
-                opening_fee_quote: self.u64()?,
-            },
+            keyset,
+            cap,
+            graph,
+            recipe,
+            chain,
+            limits,
+            fees,
+            rune,
         })
     }
 }

@@ -1,0 +1,601 @@
+//! Bitcoin Runes terms and spec-exact Runestone codec/verifier (matching `ord` 0.29.2).
+//!
+//! Licash delegates chain-level Runes indexing to an external `ord` server and uses
+//! this module in-process to:
+//! - commit a contract's `RuneId` and `unit_subunits` into `Base` (`RuneTerms`),
+//! - deterministically build `OP_RETURN OP_13` Runestones for funding, cooperative
+//!   fold, and pre-signed binary forced-exit payouts, and
+//! - decipher & simulate Runestones before signing so a cenotaph (permanent burn)
+//!   or misrouted output can never be signed.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::str::FromStr;
+
+use bitcoin::opcodes::all::{OP_PUSHNUM_13, OP_RETURN};
+use bitcoin::script::{Builder, Instruction, PushBytesBuf};
+use bitcoin::{Amount, ScriptBuf, Transaction, TxOut};
+use serde::{Deserialize, Serialize};
+
+use crate::Error;
+
+/// Canonical Runes identifier (`BLOCK:TX`, e.g. `194:1` or `840000:3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RuneId {
+    pub block: u64,
+    pub tx: u32,
+}
+
+impl RuneId {
+    /// Construct a `RuneId` enforcing the Runes invariant (`block == 0 => tx == 0`).
+    pub fn new(block: u64, tx: u32) -> Option<Self> {
+        let id = Self { block, tx };
+        if id.block == 0 && id.tx > 0 {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Delta-encode `next` relative to `self`, matching `ordinals::RuneId::delta`.
+    pub fn delta(self, next: Self) -> Option<(u128, u128)> {
+        let block = next.block.checked_sub(self.block)?;
+        let tx = if block == 0 {
+            next.tx.checked_sub(self.tx)?
+        } else {
+            next.tx
+        };
+        Some((u128::from(block), u128::from(tx)))
+    }
+
+    /// Decode the next `RuneId` from `(block_delta, tx_delta)`, matching `ordinals::RuneId::next`.
+    pub fn next(self, block: u128, tx: u128) -> Option<Self> {
+        let block = self.block.checked_add(u64::try_from(block).ok()?)?;
+        let tx = if block == self.block {
+            self.tx.checked_add(u32::try_from(tx).ok()?)?
+        } else {
+            u32::try_from(tx).ok()?
+        };
+        Self::new(block, tx)
+    }
+}
+
+impl fmt::Display for RuneId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.block, self.tx)
+    }
+}
+
+impl FromStr for RuneId {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (b, t) = s
+            .split_once(':')
+            .ok_or_else(|| Error::Protocol(format!("invalid rune id {s:?}: expected BLOCK:TX")))?;
+        let block = b
+            .parse::<u64>()
+            .map_err(|_| Error::Protocol(format!("invalid rune block in {s:?}")))?;
+        let tx = t
+            .parse::<u32>()
+            .map_err(|_| Error::Protocol(format!("invalid rune tx index in {s:?}")))?;
+        Self::new(block, tx)
+            .ok_or_else(|| Error::Protocol(format!("invalid rune id {s:?}")))
+    }
+}
+
+/// Serialized size of [`RuneTerms`] in `Base` (`block: u64` + `tx: u32` + `unit_subunits: u128`).
+pub const RUNE_TERMS_BYTES: usize = 8 + 4 + 16;
+
+/// Contract-level Runes denomination committed into `Base`.
+///
+/// Off-chain value notes, claims (`b`, `b'`), and caps remain `u32` contract units;
+/// each contract unit equals `unit_subunits` raw Runes subunits on Bitcoin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RuneTerms {
+    pub id: RuneId,
+    /// Raw Runes subunits represented by 1 contract unit (`>= 1`).
+    pub unit_subunits: u128,
+}
+
+impl RuneTerms {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.id.block == 0 || self.unit_subunits == 0 {
+            return Err(Error::Protocol("invalid rune terms".into()));
+        }
+        Ok(())
+    }
+
+    /// Convert `units` contract units to raw Runes subunits.
+    pub fn subunits(&self, units: u32) -> Result<u128, Error> {
+        u128::from(units)
+            .checked_mul(self.unit_subunits)
+            .ok_or_else(|| Error::Protocol("rune subunit overflow".into()))
+    }
+
+    pub fn to_bytes(&self) -> [u8; RUNE_TERMS_BYTES] {
+        let mut out = [0u8; RUNE_TERMS_BYTES];
+        out[..8].copy_from_slice(&self.id.block.to_be_bytes());
+        out[8..12].copy_from_slice(&self.id.tx.to_be_bytes());
+        out[12..28].copy_from_slice(&self.unit_subunits.to_be_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8; RUNE_TERMS_BYTES]) -> Result<Self, Error> {
+        let block = u64::from_be_bytes(bytes[..8].try_into().expect("8 bytes"));
+        let tx = u32::from_be_bytes(bytes[8..12].try_into().expect("4 bytes"));
+        let unit_subunits = u128::from_be_bytes(bytes[12..28].try_into().expect("16 bytes"));
+        let id = RuneId::new(block, tx)
+            .ok_or_else(|| Error::Protocol("invalid rune id in Base".into()))?;
+        let terms = Self { id, unit_subunits };
+        terms.validate()?;
+        Ok(terms)
+    }
+}
+
+/// A single Runestone transfer edict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edict {
+    pub id: RuneId,
+    pub amount: u128,
+    pub output: u32,
+}
+
+/// Cenotaph reason matching `ordinals::Flaw`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flaw {
+    EdictOutput,
+    EdictRuneId,
+    InvalidScript,
+    Opcode,
+    TrailingIntegers,
+    TruncatedField,
+    UnrecognizedEvenTag,
+    Varint,
+}
+
+impl fmt::Display for Flaw {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Result of deciphering a transaction's Runestone output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Artifact {
+    Runestone(Runestone),
+    Cenotaph(Flaw),
+}
+
+/// Transfer-focused Runestone (edicts + optional pointer).
+///
+/// Licash contracts never etch or mint inside contract/fold/payout transactions,
+/// only transfer existing Runes via edicts and a default `pointer`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Runestone {
+    pub edicts: Vec<Edict>,
+    pub pointer: Option<u32>,
+}
+
+const TAG_BODY: u128 = 0;
+const TAG_POINTER: u128 = 22;
+
+/// Encode a `u128` using Runes LEB128 varint encoding (`ordinals::varint::encode_to_vec`).
+pub fn encode_varint(mut n: u128, out: &mut Vec<u8>) {
+    while n >> 7 > 0 {
+        out.push((n as u8) | 0b1000_0000);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// Decode a Runes LEB128 varint (`ordinals::varint::decode`), rejecting truncation and overflow.
+pub fn decode_varint(bytes: &[u8]) -> Result<(u128, usize), Flaw> {
+    let mut n = 0u128;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if i > 18 {
+            return Err(Flaw::Varint);
+        }
+        let value = u128::from(byte & 0b0111_1111);
+        if i == 18 && value & 0b0111_1100 != 0 {
+            return Err(Flaw::Varint);
+        }
+        n |= value << (7 * i);
+        if byte & 0b1000_0000 == 0 {
+            return Ok((n, i + 1));
+        }
+    }
+    Err(Flaw::Varint)
+}
+
+impl Runestone {
+    /// Encode as an `OP_RETURN OP_13 <payload>` script matching `ord >= 0.21.3` (unchunked).
+    pub fn encipher(&self) -> ScriptBuf {
+        let mut payload = Vec::new();
+
+        if let Some(pointer) = self.pointer {
+            encode_varint(TAG_POINTER, &mut payload);
+            encode_varint(u128::from(pointer), &mut payload);
+        }
+
+        if !self.edicts.is_empty() {
+            encode_varint(TAG_BODY, &mut payload);
+            let mut edicts = self.edicts.clone();
+            edicts.sort_by_key(|e| e.id);
+            let mut previous = RuneId::default();
+            for edict in edicts {
+                let (block, tx) = previous
+                    .delta(edict.id)
+                    .expect("sorted edicts have non-decreasing RuneIds");
+                encode_varint(block, &mut payload);
+                encode_varint(tx, &mut payload);
+                encode_varint(edict.amount, &mut payload);
+                encode_varint(u128::from(edict.output), &mut payload);
+                previous = edict.id;
+            }
+        }
+
+        let push = PushBytesBuf::try_from(payload).expect("runestone payload fits in PushBytesBuf");
+        Builder::new()
+            .push_opcode(OP_RETURN)
+            .push_opcode(OP_PUSHNUM_13)
+            .push_slice(push)
+            .into_script()
+    }
+
+    /// Build a zero-value `TxOut` carrying this Runestone.
+    pub fn to_txout(&self) -> TxOut {
+        TxOut {
+            value: Amount::ZERO,
+            script_pubkey: self.encipher(),
+        }
+    }
+
+    /// Returns true if `script` begins with `OP_RETURN OP_13` (a Runestone candidate).
+    pub fn is_runestone_script(script: &ScriptBuf) -> bool {
+        let mut ins = script.instructions();
+        ins.next() == Some(Ok(Instruction::Op(OP_RETURN)))
+            && ins.next() == Some(Ok(Instruction::Op(OP_PUSHNUM_13)))
+    }
+
+    /// Decipher the first `OP_RETURN OP_13` output in `tx`, matching `ord 0.29.2` rules
+    /// for transfer Runestones (edicts + pointer; any unexpected even tag is a cenotaph).
+    pub fn decipher(tx: &Transaction) -> Option<Artifact> {
+        let mut payload = None;
+        for output in &tx.output {
+            let mut ins = output.script_pubkey.instructions();
+            if ins.next() != Some(Ok(Instruction::Op(OP_RETURN))) {
+                continue;
+            }
+            if ins.next() != Some(Ok(Instruction::Op(OP_PUSHNUM_13))) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            for item in ins {
+                match item {
+                    Ok(Instruction::PushBytes(push)) => bytes.extend_from_slice(push.as_bytes()),
+                    Ok(Instruction::Op(_)) => return Some(Artifact::Cenotaph(Flaw::Opcode)),
+                    Err(_) => return Some(Artifact::Cenotaph(Flaw::InvalidScript)),
+                }
+            }
+            payload = Some(bytes);
+            break;
+        }
+        let payload = payload?;
+
+        let mut integers = Vec::new();
+        let mut i = 0;
+        while i < payload.len() {
+            let Ok((val, len)) = decode_varint(&payload[i..]) else {
+                return Some(Artifact::Cenotaph(Flaw::Varint));
+            };
+            integers.push(val);
+            i += len;
+        }
+
+        let mut flaw: Option<Flaw> = None;
+        let mut edicts = Vec::new();
+        let mut fields: BTreeMap<u128, VecDeque<u128>> = BTreeMap::new();
+
+        let mut idx = 0;
+        while idx < integers.len() {
+            let tag = integers[idx];
+            if tag == TAG_BODY {
+                let mut id = RuneId::default();
+                for chunk in integers[idx + 1..].chunks(4) {
+                    if chunk.len() != 4 {
+                        flaw.get_or_insert(Flaw::TrailingIntegers);
+                        break;
+                    }
+                    let Some(next) = id.next(chunk[0], chunk[1]) else {
+                        flaw.get_or_insert(Flaw::EdictRuneId);
+                        break;
+                    };
+                    let Ok(output) = u32::try_from(chunk[3]) else {
+                        flaw.get_or_insert(Flaw::EdictOutput);
+                        break;
+                    };
+                    if usize::try_from(output).map_or(true, |o| o > tx.output.len()) {
+                        flaw.get_or_insert(Flaw::EdictOutput);
+                        break;
+                    }
+                    id = next;
+                    edicts.push(Edict {
+                        id: next,
+                        amount: chunk[2],
+                        output,
+                    });
+                }
+                break;
+            }
+            let Some(&value) = integers.get(idx + 1) else {
+                flaw.get_or_insert(Flaw::TruncatedField);
+                break;
+            };
+            fields.entry(tag).or_default().push_back(value);
+            idx += 2;
+        }
+
+        let pointer = if let Some(q) = fields.get_mut(&TAG_POINTER) {
+            if let Some(&raw) = q.front() {
+                if let Ok(p) = u32::try_from(raw) {
+                    if (p as usize) < tx.output.len() {
+                        q.pop_front();
+                        if q.is_empty() {
+                            fields.remove(&TAG_POINTER);
+                        }
+                        Some(p)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if fields.keys().any(|tag| tag % 2 == 0) {
+            flaw.get_or_insert(Flaw::UnrecognizedEvenTag);
+        }
+
+        if let Some(flaw) = flaw {
+            return Some(Artifact::Cenotaph(flaw));
+        }
+
+        Some(Artifact::Runestone(Runestone { edicts, pointer }))
+    }
+
+    /// Simulate Runes allocation across `tx.output` given total input Rune balances.
+    ///
+    /// Returns `Err(flaw)` if `tx` produces a cenotaph (which burns 100% of input Runes).
+    /// Otherwise returns a `Vec` parallel to `tx.output` containing the exact Rune balances
+    /// allocated to each output (zero entries omitted; `OP_RETURN` outputs always empty).
+    pub fn simulate(
+        tx: &Transaction,
+        input_balances: &BTreeMap<RuneId, u128>,
+    ) -> Result<Vec<BTreeMap<RuneId, u128>>, Flaw> {
+        let mut allocated: Vec<BTreeMap<RuneId, u128>> = vec![BTreeMap::new(); tx.output.len()];
+        let mut unallocated: BTreeMap<RuneId, u128> = input_balances
+            .iter()
+            .filter(|(_, &v)| v > 0)
+            .map(|(&k, &v)| (k, v))
+            .collect();
+
+        let default_output = |pointer: Option<u32>| -> Option<usize> {
+            if let Some(p) = pointer {
+                return Some(p as usize);
+            }
+            tx.output
+                .iter()
+                .position(|o| !o.script_pubkey.is_op_return())
+        };
+
+        let pointer = match Self::decipher(tx) {
+            Some(Artifact::Cenotaph(flaw)) => return Err(flaw),
+            None => None,
+            Some(Artifact::Runestone(rs)) => {
+                for edict in rs.edicts {
+                    let Some(balance) = unallocated.get_mut(&edict.id) else {
+                        continue;
+                    };
+                    if *balance == 0 {
+                        continue;
+                    }
+                    let out_idx = edict.output as usize;
+                    if out_idx == tx.output.len() {
+                        // Broadcast / divide across all non-OP_RETURN outputs
+                        let targets: Vec<usize> = tx
+                            .output
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, o)| !o.script_pubkey.is_op_return())
+                            .map(|(i, _)| i)
+                            .collect();
+                        if targets.is_empty() {
+                            continue;
+                        }
+                        if edict.amount == 0 {
+                            let count = targets.len() as u128;
+                            let base = *balance / count;
+                            let rem = (*balance % count) as usize;
+                            *balance = 0;
+                            for (pos, vout) in targets.into_iter().enumerate() {
+                                let share = base + u128::from(pos < rem);
+                                if share > 0 {
+                                    *allocated[vout].entry(edict.id).or_default() += share;
+                                }
+                            }
+                        } else {
+                            for vout in targets {
+                                let take = (*balance).min(edict.amount);
+                                if take == 0 {
+                                    break;
+                                }
+                                *balance -= take;
+                                *allocated[vout].entry(edict.id).or_default() += take;
+                            }
+                        }
+                    } else if out_idx < tx.output.len() {
+                        let take = if edict.amount == 0 {
+                            *balance
+                        } else {
+                            (*balance).min(edict.amount)
+                        };
+                        *balance -= take;
+                        if take > 0 && !tx.output[out_idx].script_pubkey.is_op_return() {
+                            *allocated[out_idx].entry(edict.id).or_default() += take;
+                        }
+                    }
+                }
+                rs.pointer
+            }
+        };
+
+        if let Some(target) = default_output(pointer) {
+            if target < tx.output.len() && !tx.output[target].script_pubkey.is_op_return() {
+                for (id, amount) in unallocated {
+                    if amount > 0 {
+                        *allocated[target].entry(id).or_default() += amount;
+                    }
+                }
+            }
+        }
+
+        Ok(allocated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version;
+
+    fn dummy_tx(outputs: Vec<TxOut>) -> Transaction {
+        Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: outputs,
+        }
+    }
+
+    fn p2tr_out(sats: u64) -> TxOut {
+        let mut s = vec![0x51, 0x20];
+        s.extend([0x11u8; 32]);
+        TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: ScriptBuf::from_bytes(s),
+        }
+    }
+
+    #[test]
+    fn varint_roundtrip_and_limits() {
+        for v in [
+            0u128,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            194,
+            840_000,
+            100_000_000_000_000_000,
+            u128::MAX,
+        ] {
+            let mut buf = Vec::new();
+            encode_varint(v, &mut buf);
+            let (dec, len) = decode_varint(&buf).unwrap();
+            assert_eq!(dec, v);
+            assert_eq!(len, buf.len());
+        }
+        // Overflow 19th byte (> 3) must fail as Flaw::Varint
+        let mut bad = vec![0x80u8; 18];
+        bad.push(0x04);
+        assert_eq!(decode_varint(&bad), Err(Flaw::Varint));
+        // Truncated varint must fail
+        assert_eq!(decode_varint(&[0x80]), Err(Flaw::Varint));
+    }
+
+    #[test]
+    fn binary_payout_runestone_roundtrips_and_allocates_exact_powers_of_two() {
+        // 16-bit UNCOMMON•GOODS (194:1, unit=1) forced-exit payout:
+        // vout 0..15 = 330-sat bit outputs, vout 16 = hub remainder, vout 17 = Runestone
+        let id = RuneId::new(194, 1).unwrap();
+        let mut outputs: Vec<TxOut> = (0..16).map(|_| p2tr_out(330)).collect();
+        outputs.push(p2tr_out(30_000)); // hub remainder (vout 16)
+        let edicts: Vec<Edict> = (0..16u32)
+            .map(|i| Edict {
+                id,
+                amount: 1u128 << i,
+                output: i,
+            })
+            .collect();
+        let rs = Runestone {
+            edicts: edicts.clone(),
+            pointer: Some(16),
+        };
+        let rs_out = rs.to_txout();
+        // Compact enough for clean relay
+        assert!(rs_out.script_pubkey.len() <= 90, "len={}", rs_out.script_pubkey.len());
+        outputs.push(rs_out);
+
+        let tx = dummy_tx(outputs);
+        assert_eq!(Runestone::decipher(&tx), Some(Artifact::Runestone(rs)));
+
+        // Input holds 65_535 (exact cap) + 500 extra -> 500 routes to pointer (vout 16)
+        let inputs = BTreeMap::from([(id, 66_035u128)]);
+        let alloc = Runestone::simulate(&tx, &inputs).unwrap();
+        for i in 0..16usize {
+            assert_eq!(alloc[i].get(&id).copied(), Some(1u128 << i));
+        }
+        assert_eq!(alloc[16].get(&id).copied(), Some(500));
+        assert!(alloc[17].is_empty());
+    }
+
+    #[test]
+    fn intermediate_hop_without_runestone_routes_all_to_vout_0() {
+        let id = RuneId::new(194, 2).unwrap();
+        let tx = dummy_tx(vec![p2tr_out(90_000), p2tr_out(330), p2tr_out(330)]);
+        assert_eq!(Runestone::decipher(&tx), None);
+        let inputs = BTreeMap::from([(id, 200_000_0000_0000u128)]);
+        let alloc = Runestone::simulate(&tx, &inputs).unwrap();
+        assert_eq!(alloc[0].get(&id).copied(), Some(200_000_0000_0000));
+        assert!(alloc[1].is_empty());
+        assert!(alloc[2].is_empty());
+    }
+
+    #[test]
+    fn out_of_range_pointer_or_edict_is_cenotaph() {
+        let id = RuneId::new(194, 1).unwrap();
+        let bad_ptr = Runestone {
+            edicts: vec![Edict {
+                id,
+                amount: 1,
+                output: 0,
+            }],
+            pointer: Some(9),
+        };
+        let tx = dummy_tx(vec![p2tr_out(330), bad_ptr.to_txout()]);
+        assert_eq!(
+            Runestone::decipher(&tx),
+            Some(Artifact::Cenotaph(Flaw::UnrecognizedEvenTag))
+        );
+        let bad_out = Runestone {
+            edicts: vec![Edict {
+                id,
+                amount: 1,
+                output: 9,
+            }],
+            pointer: None,
+        };
+        let tx2 = dummy_tx(vec![p2tr_out(330), bad_out.to_txout()]);
+        assert_eq!(
+            Runestone::decipher(&tx2),
+            Some(Artifact::Cenotaph(Flaw::EdictOutput))
+        );
+    }
+}

@@ -78,6 +78,230 @@ impl Openings {
         self.fund_at(deposit, value, &outputs, rate).await
     }
 
+
+    /// Fund a Bitcoin Runes contract output `F:0` using `ord` for safe Runic +
+    /// BTC-only UTXO selection (never touches inscriptions or stray Runes, and
+    /// verifies the resulting `F` against `ord` before returning).
+    pub(super) async fn fund_runes(
+        &self,
+        deposit: OutPoint,
+        value: &TxOut,
+        outputs: Vec<TxOut>,
+        rt: licash::rune::RuneTerms,
+        cap_units: u32,
+    ) -> Result<(Transaction, Vec<TxOut>)> {
+        use anyhow::{bail, ensure};
+        use bitcoin::{Address, Amount, ScriptBuf, Sequence, Witness};
+        use licash::rune::{Edict, Runestone};
+        use std::str::FromStr;
+
+        let ord = self
+            .ord()
+            .context("Runes contract requires an --ord-url indexer on the hub")?;
+        let cap_subunits = rt.subunits(cap_units)?;
+        let contract_out = outputs
+            .first()
+            .cloned()
+            .context("runes funding missing F:0 contract output")?;
+        let dust = 330u64;
+
+        // Check whether Alice's deposit UTXO carries any Runes (in addition to BTC).
+        let deposit_info = ord.output(deposit).await?;
+        ensure!(
+            deposit_info.indexed && !deposit_info.spent,
+            "holder deposit {} is not indexed/unspent in ord",
+            deposit
+        );
+        let mut input_target_runes: u128 = 0;
+        let mut has_other_runes = false;
+        for (name, amt) in &deposit_info.runes {
+            let id = ord.rune_id_of(name).await?;
+            if id == rt.id {
+                input_target_runes = input_target_runes
+                    .checked_add(*amt)
+                    .context("deposit rune balance overflow")?;
+            } else if *amt > 0 {
+                has_other_runes = true;
+            }
+        }
+
+        // Fetch confirmed wallet UTXOs from Bitcoin Core and partition via `ord`.
+        let raw_unspent: Value = self
+            .wallet
+            .rpc("listunspent", json!([1]))
+            .await
+            .context("listunspent for runes funding")?;
+        let mut coins = Vec::new();
+        for entry in raw_unspent.as_array().context("listunspent not array")? {
+            let spendable = entry["spendable"].as_bool().unwrap_or(true);
+            let safe = entry["safe"].as_bool().unwrap_or(true);
+            if !spendable || !safe {
+                continue;
+            }
+            let txid: bitcoin::Txid = entry["txid"]
+                .as_str()
+                .context("unspent txid")?
+                .parse()?;
+            let vout = entry["vout"].as_u64().context("unspent vout")? as u32;
+            let op = OutPoint { txid, vout };
+            if op == deposit {
+                continue;
+            }
+            let spk_hex = entry["scriptPubKey"]
+                .as_str()
+                .context("unspent scriptPubKey")?;
+            let spk = ScriptBuf::from_hex(spk_hex)?;
+            if !(spk.is_p2wpkh() || spk.is_p2wsh() || spk.is_p2tr()) {
+                continue;
+            }
+            let btc = entry["amount"].as_f64().context("unspent amount")?;
+            let sat = Amount::from_btc(btc)?;
+            let confirmations = entry["confirmations"].as_u64().unwrap_or(0) as u32;
+            coins.push(crate::ord::UnspentCoin {
+                outpoint: op,
+                txout: TxOut {
+                    value: sat,
+                    script_pubkey: spk,
+                },
+                confirmations,
+            });
+        }
+
+        let (runic_coins, btc_only_coins) = ord.partition_unspent(&coins, rt.id).await?;
+
+        let mut chosen_inputs: Vec<(OutPoint, TxOut)> = vec![(deposit, value.clone())];
+        let mut total_btc = value.value.to_sat();
+
+        // 1. Select confirmed Hub Runic UTXOs until `input_target_runes >= cap_subunits`.
+        for (coin, bal) in runic_coins {
+            if input_target_runes >= cap_subunits {
+                break;
+            }
+            let info = ord.output(coin.outpoint).await?;
+            if info.runes.len() > 1 {
+                has_other_runes = true;
+            }
+            input_target_runes = input_target_runes
+                .checked_add(bal)
+                .context("hub rune balance overflow")?;
+            total_btc = total_btc
+                .checked_add(coin.txout.value.to_sat())
+                .context("hub btc sum overflow")?;
+            chosen_inputs.push((coin.outpoint, coin.txout));
+        }
+        ensure!(
+            input_target_runes >= cap_subunits,
+            "hub wallet has {input_target_runes} subunits of {}, need {cap_subunits}",
+            rt.id
+        );
+
+        let needs_rune_change = input_target_runes > cap_subunits || has_other_runes;
+        let rune_change_spk = if needs_rune_change {
+            let addr_s: String = serde_json::from_value(
+                self.wallet
+                    .rpc("getrawchangeaddress", json!(["bech32m"]))
+                    .await
+                    .context("getrawchangeaddress for rune change")?,
+            )?;
+            Some(Address::from_str(&addr_s)?.assume_checked().script_pubkey())
+        } else {
+            None
+        };
+        let btc_change_spk = {
+            let addr_s: String = serde_json::from_value(
+                self.wallet
+                    .rpc("getrawchangeaddress", json!(["bech32m"]))
+                    .await
+                    .context("getrawchangeaddress for btc change")?,
+            )?;
+            Address::from_str(&addr_s)?.assume_checked().script_pubkey()
+        };
+
+        let rs = Runestone {
+            edicts: vec![Edict {
+                id: rt.id,
+                amount: cap_subunits,
+                output: 0,
+            }],
+            pointer: if needs_rune_change { Some(1) } else { None },
+        };
+        let rs_out = rs.to_txout();
+
+        // 2. Select BTC-only UTXOs to cover contract BTC reserve + change carrier + fee.
+        let rate = self.rate().await.min(terms::quote_ceiling() * 0.8).max(1.0);
+        let rune_change_sat = if needs_rune_change { dust } else { 0 };
+        let base_out_sat = contract_out.value.to_sat() + rune_change_sat;
+
+        let estimate_fee = |n_inputs: usize, has_btc_change: bool| -> u64 {
+            let n_p2tr_outs = 1 + usize::from(needs_rune_change) + usize::from(has_btc_change);
+            let rs_bytes = 9 + rs_out.script_pubkey.len();
+            // Conservative Taproot signed vsize: 11 overhead + 58 per P2TR input + 43 per P2TR out + runestone
+            let vsize = 11 + n_inputs * 58 + n_p2tr_outs * 43 + rs_bytes;
+            ((vsize as f64) * rate).ceil() as u64
+        };
+
+        for coin in btc_only_coins {
+            let needed = base_out_sat + estimate_fee(chosen_inputs.len(), true) + dust;
+            if total_btc >= needed {
+                break;
+            }
+            total_btc = total_btc
+                .checked_add(coin.txout.value.to_sat())
+                .context("hub btc-only sum overflow")?;
+            chosen_inputs.push((coin.outpoint, coin.txout));
+        }
+
+        let fee_with_change = estimate_fee(chosen_inputs.len(), true);
+        let mut tx_outputs = vec![contract_out];
+        if let Some(spk) = rune_change_spk {
+            tx_outputs.push(TxOut {
+                value: Amount::from_sat(dust),
+                script_pubkey: spk,
+            });
+        }
+        let leftover = total_btc
+            .checked_sub(base_out_sat)
+            .context("hub wallet has insufficient BTC-only UTXOs for runes funding")?;
+        if leftover >= fee_with_change + dust {
+            tx_outputs.push(TxOut {
+                value: Amount::from_sat(leftover - fee_with_change),
+                script_pubkey: btc_change_spk,
+            });
+        } else {
+            let fee_no_change = estimate_fee(chosen_inputs.len(), false);
+            if leftover < fee_no_change {
+                bail!(
+                    "hub wallet has insufficient BTC-only UTXOs: leftover {leftover} sat < fee {fee_no_change} sat"
+                );
+            }
+        }
+        tx_outputs.push(rs_out);
+
+        let funding = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: chosen_inputs
+                .iter()
+                .map(|(op, _)| TxIn {
+                    previous_output: *op,
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                })
+                .collect(),
+            output: tx_outputs,
+        };
+        let prevouts: Vec<TxOut> = chosen_inputs.into_iter().map(|(_, o)| o).collect();
+
+        let (fee, most) = fee_and_ceiling(&funding, &prevouts)?;
+        ensure!(
+            fee <= most,
+            "runes funding F fee {fee} sat exceeds quote ceiling {most} sat"
+        );
+        ord.verify_funding(&funding, rt, cap_units).await?;
+        Ok((funding, prevouts))
+    }
+
     /// [`Openings::fund`] at `rate`, in sat/vB.
     async fn fund_at(
         &self,

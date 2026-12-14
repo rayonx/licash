@@ -88,6 +88,10 @@ struct Cli {
         default_value = "0"
     )]
     collect_min: Msat,
+    /// External `ord` HTTP server (`--index-runes`) used to independently
+    /// verify Runes funding transactions before signing.
+    #[arg(long = "ord-url", global = true, env = "LICASH_ORD_URL")]
+    ord_url: Option<String>,
     /// Diagnostic logs on stderr, as text or JSON.
     ///
     /// Off by default. RUST_LOG also enables diagnostics; explicit --log
@@ -861,6 +865,10 @@ fn main() -> ExitCode {
     let cli = Cli::from_arg_matches(&matches)
         .map_err(|e| e.format(&mut command))
         .unwrap_or_else(|e| e.exit());
+    if let Some(ref url) = cli.ord_url {
+        // Propagate to `licash_contracts::holder::driver` for Runes funding verification.
+        std::env::set_var("LICASH_ORD_URL", url);
+    }
     logging(cli.log);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
