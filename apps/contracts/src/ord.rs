@@ -45,6 +45,19 @@ pub struct RuneInfo {
     pub symbol: Option<String>,
 }
 
+impl RuneInfo {
+    /// Convert into the public [`licash_api::RuneAsset`] advertised by a hub.
+    pub fn to_asset(&self, unit_subunits: u128) -> licash_api::RuneAsset {
+        licash_api::RuneAsset {
+            id: self.id.to_string(),
+            spaced_rune: self.spaced_rune.clone(),
+            divisibility: self.divisibility,
+            symbol: self.symbol.clone(),
+            unit_subunits: unit_subunits.to_string(),
+        }
+    }
+}
+
 /// Parsed UTXO state from `GET /output/<txid>:<vout>`.
 #[derive(Clone, Debug)]
 pub struct OutputInfo {
@@ -66,27 +79,23 @@ impl OutputInfo {
     }
 }
 
+/// Exact `u128` deserializer accepting both raw unquoted JSON integers up to
+/// `u128::MAX` (as emitted by `ord` for high-divisibility/large-supply Runes)
+/// and quoted decimal strings without falling back to lossy `f64`.
 fn de_u128<'de, D>(deserializer: D) -> std::result::Result<u128, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct V;
-    impl<'de> de::Visitor<'de> for V {
-        type Value = u128;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("u128 integer or decimal string")
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<u128, E> {
-            Ok(u128::from(v))
-        }
-        fn visit_u128<E: de::Error>(self, v: u128) -> std::result::Result<u128, E> {
-            Ok(v)
-        }
-        fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<u128, E> {
-            s.parse::<u128>().map_err(E::custom)
-        }
-    }
-    deserializer.deserialize_any(V)
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    let s = raw.get().trim();
+    let digits = if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    };
+    digits
+        .parse::<u128>()
+        .map_err(|e| de::Error::custom(format!("invalid u128 amount {s}: {e}")))
 }
 
 #[derive(Deserialize)]
@@ -186,14 +195,23 @@ impl OrdClient {
         Ok(status)
     }
 
-    /// Resolve a Rune by ID (`"194:2"`) or spaced/unspaced name (`"COMMON•GOODS•MOCK"`).
+    /// Resolve a Rune by ID (`"194:2"`, `"840000:3"`), spaced name (`"DOG•GO•TO•THE•MOON"`),
+    /// dotted/lowercase name (`"dog.go.to.the.moon"`), or unspaced name (`"doggotothemoon"`).
     pub async fn rune(&self, query: &str) -> Result<RuneInfo> {
-        let encoded = pct_encode_segment(query);
+        let normalized = licash::rune::normalize_rune_query(query)?;
+        let encoded = pct_encode_segment(&normalized);
         let raw: RawRuneResponse = self.get_json(&format!("/rune/{encoded}")).await?;
         let id: RuneId = raw
             .id
             .parse()
             .with_context(|| format!("invalid RuneId '{}' from ord", raw.id))?;
+        ensure!(
+            raw.entry.divisibility <= licash::rune::MAX_DIVISIBILITY,
+            "rune {} has invalid divisibility {} (max {})",
+            raw.entry.spaced_rune,
+            raw.entry.divisibility,
+            licash::rune::MAX_DIVISIBILITY
+        );
         let info = RuneInfo {
             id,
             spaced_rune: raw.entry.spaced_rune,
@@ -424,6 +442,35 @@ mod tests {
         assert_eq!(parsed_rune.id, "194:1");
         assert_eq!(parsed_rune.entry.spaced_rune, "UNCOMMON•GOODS");
         assert_eq!(pct_encode_segment("UNCOMMON•GOODS"), "UNCOMMON%E2%80%A2GOODS");
+
+        // Arbitrary Runes spec: u128::MAX raw JSON integer (> u64::MAX), quoted u128 string,
+        // max divisibility 38, null symbol, and multi-byte emoji symbol.
+        let extreme_output = r#"{
+            "confirmations": 6,
+            "indexed": true,
+            "inscriptions": [],
+            "runes": {
+                "MAX\u2022DIVISIBILITY\u2022RUNE": {
+                    "amount": 340282366920938463463374607431768211455,
+                    "divisibility": 38,
+                    "symbol": null
+                },
+                "DOG\u2022GO\u2022TO\u2022THE\u2022MOON": {
+                    "amount": "100000000000000000000000000000",
+                    "divisibility": 18,
+                    "symbol": "\ud83d\udc15"
+                }
+            },
+            "spent": false,
+            "value": 330
+        }"#;
+        let parsed_extreme: RawOutputResponse = serde_json::from_str(extreme_output).unwrap();
+        let ex_runes = parsed_extreme.runes.unwrap();
+        assert_eq!(ex_runes["MAX•DIVISIBILITY•RUNE"].amount, u128::MAX);
+        assert_eq!(
+            ex_runes["DOG•GO•TO•THE•MOON"].amount,
+            100_000_000_000_000_000_000_000_000_000u128
+        );
     }
     #[tokio::test]
     async fn verify_funding_rejects_malicious_funding_and_accepts_clean() {

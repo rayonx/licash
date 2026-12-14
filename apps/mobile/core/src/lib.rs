@@ -289,6 +289,20 @@ pub struct Hub {
     pub refund_fee: Rate,
     /// The recovery contracts it opens now, if it does.
     pub contracts: Option<ContractTerms>,
+    /// Bitcoin Rune collateral denomination, if this is a Runes-backed hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rune: Option<RuneAsset>,
+}
+
+/// Public Bitcoin Runes denomination advertised by a Runes-backed hub.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "native", derive(uniffi::Record))]
+pub struct RuneAsset {
+    pub id: String,
+    pub spaced_rune: String,
+    pub divisibility: u8,
+    pub symbol: Option<String>,
+    pub unit_subunits: String,
 }
 
 /// The recovery contracts a hub opens, as its info says. A contract locks

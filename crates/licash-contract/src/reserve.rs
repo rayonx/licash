@@ -47,13 +47,17 @@ const TERMINAL_MARGIN: u64 = 2;
 /// output for each of the graph's bits from `low_bits`, and one of a rest,
 /// counted whether the cap has one or not (the graph's terms do not say).
 /// Conservative upper bound (in vB) for a terminal Runestone `OP_RETURN`
-/// carrying binary-bit edicts plus a pointer for Runes contracts.
-const RUNESTONE_VSIZE: u64 = 240;
+/// carrying up to `outputs` binary-bit edicts plus a pointer for ANY Runes spec
+/// (arbitrary `u64:u32` `RuneId` and `u128::MAX`-scale amounts up to divisibility 38,
+/// including 520-byte pushdata chunking overhead).
+pub fn runestone_vsize(outputs: u64) -> u64 {
+    48u64.saturating_add(23u64.saturating_mul(outputs))
+}
 
 pub fn terminal_vsize(g: &GraphTerms) -> u64 {
     let outputs = u64::from(g.bits.saturating_sub(g.low_bits)) + 1;
     let runestone = if licash::recovery::runes(g.id) {
-        RUNESTONE_VSIZE
+        runestone_vsize(outputs)
     } else {
         0
     };

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ago, amountText, charge, digits, feeOf, host, middle, msat, msatDigits, msatGroup, msatOf, parseSats, paying, percent, sat, satsOf, share, shortHost, splitFraction } from "../src/format";
+import { ago, amountText, charge, digits, formatHubAmount, formatRuneSubunits, feeOf, host, middle, msat, msatDigits, msatGroup, msatOf, parseSats, paying, percent, sat, satsOf, share, shortHost, splitFraction } from "../src/format";
 
 describe("amounts", () => {
   test("grouped, the unit said, msat exact to three decimals", () => {
@@ -184,5 +184,34 @@ describe("long text", () => {
 describe("counts", () => {
   test("digits grouped", () => {
     expect(digits(1234567)).toBe("1,234,567");
+  });
+});
+
+describe("runes specs", () => {
+  test("formats any divisibility 0..=38 and u128::MAX with exact BigInt precision", () => {
+    expect(formatRuneSubunits(42001n, 0, "⧉")).toBe("42,001 ⧉");
+    expect(formatRuneSubunits(42001n, 2, null)).toBe("420.01 ¤");
+    expect(formatRuneSubunits(1n, 8, "₿")).toBe("0.00000001 ₿");
+    expect(formatRuneSubunits(10n ** 38n, 38, "🐕")).toBe("1 🐕");
+    expect(formatRuneSubunits(340282366920938463463374607431768211455n, 38, "¤")).toBe(
+      "3.40282366920938463463374607431768211455 ¤",
+    );
+  });
+  test("formats hub amounts as Runes when asset is present and sats otherwise", () => {
+    expect(formatHubAmount(12_345_000, null)).toBe("12,345 sat");
+    expect(
+      formatHubAmount(42_001_000, {
+        divisibility: 8,
+        symbol: "⿻",
+        unit_subunits: "1000000",
+      }),
+    ).toBe("420.01 ⿻");
+    expect(
+      formatHubAmount(2_000, {
+        divisibility: 38,
+        symbol: "🐕",
+        unit_subunits: "100000000000000000000000000000000000000",
+      }),
+    ).toBe("2 🐕");
   });
 });

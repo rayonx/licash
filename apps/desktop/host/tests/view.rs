@@ -43,6 +43,7 @@ fn hub() -> Hub {
         lock_fee: rate,
         refund_fee: rate,
         contracts: None,
+        rune: None,
     }
 }
 

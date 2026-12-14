@@ -201,3 +201,48 @@ export function span(ms: number): string {
 export function digits(n: number): string {
   return Math.round(n).toLocaleString("en-US");
 }
+
+/** Format raw Runes subunits using exact BigInt arithmetic for any protocol divisibility (`0..=38`) and symbol. */
+export function formatRuneSubunits(
+  subunits: bigint,
+  divisibility: number,
+  symbol?: string | null,
+): string {
+  const sym = symbol && symbol.length > 0 ? symbol : "¤";
+  const div = Math.max(0, Math.min(38, Math.trunc(divisibility)));
+  const raw = (subunits < 0n ? -subunits : subunits).toString();
+  const sign = subunits < 0n ? "-" : "";
+  let wholeRaw: string;
+  let fracRaw: string;
+  if (div === 0) {
+    wholeRaw = raw;
+    fracRaw = "";
+  } else if (raw.length <= div) {
+    wholeRaw = "0";
+    fracRaw = "0".repeat(div - raw.length) + raw;
+  } else {
+    wholeRaw = raw.slice(0, raw.length - div);
+    fracRaw = raw.slice(raw.length - div);
+  }
+  const fracTrimmed = fracRaw.replace(/0+$/, "");
+  const wholeGrouped = wholeRaw.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return fracTrimmed.length > 0
+    ? `${sign}${wholeGrouped}.${fracTrimmed} ${sym}`
+    : `${sign}${wholeGrouped} ${sym}`;
+}
+
+/** Format a hub balance (`msat` note units) as either Runes (when `rune` is present) or sats. */
+export function formatHubAmount(
+  amountMsat: number,
+  rune?: { divisibility: number; symbol?: string | null; unit_subunits: string } | null,
+): string {
+  if (!rune) return msat(amountMsat);
+  try {
+    const unitSubunits = BigInt(rune.unit_subunits);
+    if (unitSubunits <= 0n) return msat(amountMsat);
+    const units = BigInt(Math.floor(amountMsat / 1000));
+    return formatRuneSubunits(units * unitSubunits, rune.divisibility, rune.symbol);
+  } catch {
+    return msat(amountMsat);
+  }
+}

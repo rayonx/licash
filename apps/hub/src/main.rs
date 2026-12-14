@@ -272,14 +272,15 @@ struct Chain {
     )]
     rune: Option<String>,
     /// Raw Rune subunits per contract unit (defaults to 1).
+    /// Accepts plain or grouped integers (`1`, `100_000_000`) or powers of 10 (`1e18`, `10^30`).
     #[arg(
         long = "rune-unit",
         value_name = "SUBUNITS",
         env = "LICASH_HUB_RUNE_UNIT",
-        default_value_t = 1,
+        default_value = "1",
         requires = "rune"
     )]
-    rune_unit: u128,
+    rune_unit: String,
     /// Scale the prover's estimate of each proof by this, as the hub admits
     /// contracts (it opens one only if its prover could prove an exit of
     /// every contract it holds at once, in an assert window) and as it
@@ -1295,7 +1296,7 @@ fn command(cli: Cli) -> anyhow::Result<()> {
             let own_setup_fee = chain.contracts_own_setup_fee;
             let ord_url = chain.ord_url.clone();
             let rune_arg = chain.rune.clone();
-            let rune_unit = chain.rune_unit;
+            let rune_unit_arg = chain.rune_unit.clone();
             let wallet = match (&chain.contracts_wallet, &chain.url) {
                 (Some(url), _) => Some(url.parse::<Source>().context("--contracts-wallet")?),
                 (None, Some(url)) if contracting && url.starts_with("esplora+") => anyhow::bail!(
@@ -1450,6 +1451,8 @@ fn command(cli: Cli) -> anyhow::Result<()> {
                         let status = runtime
                             .block_on(ord.status())
                             .context("checking --ord-url /status")?;
+                        let rune_unit = licash::rune::parse_unit_subunits(&rune_unit_arg)
+                            .with_context(|| format!("parsing --rune-unit {rune_unit_arg:?}"))?;
                         let info = runtime
                             .block_on(ord.rune(rune_query))
                             .with_context(|| format!("resolving --rune {rune_query}"))?;
@@ -1457,14 +1460,17 @@ fn command(cli: Cli) -> anyhow::Result<()> {
                             id: info.id,
                             unit_subunits: rune_unit,
                         };
-                        openings.with_runes(ord, terms).context("--rune")?;
+                        let asset = info.to_asset(rune_unit);
+                        openings.with_runes(ord, terms, asset).context("--rune")?;
                         tracing::info!(
                             ord_url,
                             ord_chain = %status.chain,
                             ord_height = ?status.height,
                             rune_id = %info.id,
                             rune_name = %info.spaced_rune,
-                            unit_subunits = rune_unit,
+                            divisibility = info.divisibility,
+                            symbol = ?info.symbol,
+                            unit_subunits = %rune_unit,
                             "hub contracts configured for Bitcoin Runes"
                         );
                     }

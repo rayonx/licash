@@ -2349,6 +2349,13 @@ fn hub(url: &str, info: &licash_api::Info, network: licash::spend::ChainProfile)
         lock_fee: flat(info.fees.lock),
         refund_fee: flat(info.fees.refund),
         contracts: info.contracts.map(contract_terms),
+        rune: info.rune.clone().map(|r| crate::RuneAsset {
+            id: r.id,
+            spaced_rune: r.spaced_rune,
+            divisibility: r.divisibility,
+            symbol: r.symbol,
+            unit_subunits: r.unit_subunits,
+        }),
     }
 }
 

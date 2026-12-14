@@ -230,6 +230,8 @@ pub struct Hub {
     lock_fee: Rate,
     refund_fee: Rate,
     contracts: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rune: Option<licash_api::RuneAsset>,
 }
 
 #[derive(Serialize)]
@@ -282,6 +284,7 @@ impl Hub {
                     "funds": c.funds, "full": c.full, "exit_blocks": c.windows.map(|w| w.exit_blocks()),
                 })
             }),
+            rune: info.rune.clone(),
         }
     }
 }
@@ -645,6 +648,7 @@ mod tests {
             lock_fee: rate(),
             refund_fee: rate(),
             contracts: None,
+            rune: None,
         };
         keys(
             hub,

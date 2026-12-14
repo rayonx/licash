@@ -1178,10 +1178,14 @@ async fn run(cli: Cli, collection: &mut Option<background::Collection>) -> anyho
         } => {
             let hubs = wallet.hubs()?;
             let rows = hubs.iter().map(|(url, info)| {
-                json!({
+                let mut row = json!({
                     "url": url, "fees": info.fees, "locks": info.locks.is_some(),
                     "address": hex::encode(info.address.to_bytes()),
-                })
+                });
+                if let Some(rune) = &info.rune {
+                    row["rune"] = json!(rune);
+                }
+                row
             });
             let lines = hubs.iter().map(|(url, info)| {
                 let agreed = wallet.fee_ceilings(url).ok().flatten();
@@ -1189,17 +1193,46 @@ async fn run(cli: Cli, collection: &mut Option<background::Collection>) -> anyho
                     true => "  more than agreed: hub fees",
                     false => "",
                 };
-                format!("{url}  {}{raised}", say::payment_fee(&info.fees))
+                let rune = match &info.rune {
+                    Some(r) => format!(
+                        "  rune {} ({}, div {}, unit {})",
+                        r.spaced_rune, r.id, r.divisibility, r.unit_subunits
+                    ),
+                    None => String::new(),
+                };
+                format!("{url}  {}{rune}{raised}", say::payment_fee(&info.fees))
             });
             show(json, rows.collect(), lines.collect::<Vec<_>>().join("\n"));
         }
         Command::Balance { details } => {
             let balance = wallet.balance()?;
+            let hub_runes: std::collections::HashMap<String, licash_api::RuneAsset> = wallet
+                .hubs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(url, info)| info.rune.map(|r| (url, r)))
+                .collect();
+            let fmt_hub_amt = |hub: &str, msat: Msat| -> String {
+                if let Some(r) = hub_runes.get(hub) {
+                    let units = msat.sat_floor();
+                    if let Some(fmt) = r.format_units(units) {
+                        return format!("{fmt} {} ({units} units)", r.spaced_rune);
+                    }
+                }
+                say::sat(msat)
+            };
             let rows = balance.iter().map(|b| {
-                json!({
+                let mut row = json!({
                     "hub": b.hub, "available": say::json_sat(b.available),
                     "pending": say::json_sat(b.pending),
-                })
+                });
+                if let Some(r) = hub_runes.get(&b.hub) {
+                    row["rune"] = json!(r);
+                    if let Some(fmt) = r.format_units(b.available.sat_floor()) {
+                        row["available_rune"] = json!(fmt);
+                    }
+                }
+                row
             });
             let total: Msat = balance.iter().map(|b| b.available).sum();
             let mut lines = vec![format!("balance  {}", say::sat(total))];
@@ -1209,12 +1242,12 @@ async fn run(cli: Cli, collection: &mut Option<background::Collection>) -> anyho
             }
             if details {
                 lines.extend(balance.iter().map(|b| match b.pending {
-                    Msat::ZERO => format!("{}  {}", b.hub, say::sat(b.available)),
+                    Msat::ZERO => format!("{}  {}", b.hub, fmt_hub_amt(&b.hub, b.available)),
                     p => format!(
                         "{}  {} ({} pending)",
                         b.hub,
-                        say::sat(b.available),
-                        say::sat(p)
+                        fmt_hub_amt(&b.hub, b.available),
+                        fmt_hub_amt(&b.hub, p)
                     ),
                 }));
             }

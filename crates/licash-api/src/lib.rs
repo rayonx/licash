@@ -571,6 +571,47 @@ pub struct Info {
     /// older than its telling. Not part of its [`Info::identity`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backups: Option<backups::Terms>,
+    /// Bitcoin Rune collateral denomination for Runes-backed hubs.
+    /// None for standard BTC hubs. Not part of [`Info::identity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rune: Option<RuneAsset>,
+}
+
+/// Public Bitcoin Runes denomination advertised by a Runes-backed hub in [`Info::rune`].
+///
+/// Works for any Bitcoin Runes spec: arbitrary `BLOCK:TX` IDs, divisibility `0..=38`,
+/// optional Unicode/emoji symbols, and full `u128` `unit_subunits` serialized as a
+/// decimal string so JSON/JavaScript consumers never lose precision above `2^53`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuneAsset {
+    /// Canonical Rune ID (`BLOCK:TX`, e.g. `"840000:3"`).
+    pub id: String,
+    /// Spaced Rune name (e.g. `"DOG•GO•TO•THE•MOON"`).
+    pub spaced_rune: String,
+    /// Protocol divisibility (`0..=38`).
+    pub divisibility: u8,
+    /// Optional Unicode symbol (defaults to `"¤"` per Runes spec when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Raw Runes subunits per 1 Licash contract unit (`>= 1`, decimal string for exact `u128`).
+    pub unit_subunits: String,
+}
+
+impl RuneAsset {
+    /// Parse `unit_subunits` as exact `u128`.
+    pub fn unit_subunits_u128(&self) -> Option<u128> {
+        self.unit_subunits.parse::<u128>().ok().filter(|&v| v > 0)
+    }
+
+    /// Format a whole number of contract units into human-readable Rune amount + symbol.
+    pub fn format_units(&self, units: u64) -> Option<String> {
+        let subunits = u128::from(units).checked_mul(self.unit_subunits_u128()?)?;
+        Some(licash::rune::format_subunits(
+            subunits,
+            self.divisibility,
+            self.symbol.as_deref(),
+        ))
+    }
 }
 
 impl Info {
@@ -602,6 +643,7 @@ impl Info {
             keeping: None,
             max_outputs: None,
             backups: None,
+            rune: None,
         }
     }
 

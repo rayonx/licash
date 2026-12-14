@@ -432,6 +432,7 @@ impl Quote {
                 g.id
             );
             rune.validate()?;
+            rune.subunits(self.cap)?;
         }
         Ok(())
     }

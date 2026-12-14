@@ -83,6 +83,154 @@ impl FromStr for RuneId {
     }
 }
 
+/// Maximum divisibility allowed by the Bitcoin Runes protocol (`0..=38`).
+pub const MAX_DIVISIBILITY: u8 = 38;
+
+/// Maximum single script pushdata element size in Bitcoin Script (`520` bytes).
+/// Matching `ordinals::Runestone::encipher`, payloads longer than 520 bytes are
+/// split into 520-byte pushdata chunks (shorter payloads stay a single push).
+pub const MAX_SCRIPT_ELEMENT_SIZE: usize = 520;
+
+/// Default currency symbol defined by the Runes protocol when an etching omits one.
+pub const DEFAULT_RUNE_SYMBOL: &str = "¤";
+
+/// Normalize any human or machine Rune identifier into the canonical form `ord` expects:
+/// - Numeric `BLOCK:TX` (`block >= 1`, `tx: u32`) -> `"BLOCK:TX"`
+/// - Spaced or unspaced name (`A-Z`, spacers `•`, `.`, or `·`, case-insensitive, 1..=28 letters)
+///   -> uppercase with `•` spacers (e.g. `"dog.go.to.the.moon"` -> `"DOG•GO•TO•THE•MOON"`).
+pub fn normalize_rune_query(query: &str) -> Result<String, Error> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Protocol("empty rune specification".into()));
+    }
+    if trimmed.contains(':') {
+        let id: RuneId = trimmed.parse()?;
+        if id.block == 0 {
+            return Err(Error::Protocol(format!(
+                "invalid rune id {trimmed:?}: block must be >= 1"
+            )));
+        }
+        return Ok(id.to_string());
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut letters = 0usize;
+    let mut prev_spacer = true; // disallow leading spacer
+    for ch in trimmed.chars() {
+        match ch {
+            'a'..='z' | 'A'..='Z' => {
+                out.push(ch.to_ascii_uppercase());
+                letters += 1;
+                prev_spacer = false;
+            }
+            '•' | '.' | '·' => {
+                if prev_spacer {
+                    return Err(Error::Protocol(format!(
+                        "invalid rune name {trimmed:?}: leading or consecutive spacer"
+                    )));
+                }
+                out.push('•');
+                prev_spacer = true;
+            }
+            _ => {
+                return Err(Error::Protocol(format!(
+                    "invalid character {ch:?} in rune specification {trimmed:?}"
+                )));
+            }
+        }
+    }
+    if letters == 0 || letters > 28 {
+        return Err(Error::Protocol(format!(
+            "invalid rune name {trimmed:?}: expected 1..=28 letters, got {letters}"
+        )));
+    }
+    if prev_spacer {
+        return Err(Error::Protocol(format!(
+            "invalid rune name {trimmed:?}: trailing spacer"
+        )));
+    }
+    Ok(out)
+}
+
+/// Parse a `unit_subunits` specification (`>= 1`, `<= u128::MAX`):
+/// - Plain or grouped decimal integer: `"1"`, `"100_000_000"`, `"1,000,000"`
+/// - Power-of-10 shorthand: `"10^8"`, `"10^18"`, `"1e18"`, `"5e12"`
+pub fn parse_unit_subunits(raw: &str) -> Result<u128, Error> {
+    let s = raw.trim().replace(['_', ','], "");
+    if s.is_empty() {
+        return Err(Error::Protocol("empty rune unit_subunits".into()));
+    }
+    let val = if let Some((base_s, exp_s)) = s.split_once('^') {
+        let base: u128 = base_s
+            .parse()
+            .map_err(|_| Error::Protocol(format!("invalid base in rune unit {raw:?}")))?;
+        let exp: u32 = exp_s
+            .parse()
+            .map_err(|_| Error::Protocol(format!("invalid exponent in rune unit {raw:?}")))?;
+        base.checked_pow(exp)
+            .ok_or_else(|| Error::Protocol(format!("rune unit {raw:?} overflows u128")))?
+    } else if let Some((mant_s, exp_s)) = s.split_once(['e', 'E']) {
+        let mant: u128 = mant_s
+            .parse()
+            .map_err(|_| Error::Protocol(format!("invalid mantissa in rune unit {raw:?}")))?;
+        let exp: u32 = exp_s
+            .parse()
+            .map_err(|_| Error::Protocol(format!("invalid exponent in rune unit {raw:?}")))?;
+        let pow = 10u128
+            .checked_pow(exp)
+            .ok_or_else(|| Error::Protocol(format!("rune unit {raw:?} overflows u128")))?;
+        mant.checked_mul(pow)
+            .ok_or_else(|| Error::Protocol(format!("rune unit {raw:?} overflows u128")))?
+    } else {
+        s.parse::<u128>()
+            .map_err(|_| Error::Protocol(format!("invalid rune unit {raw:?}")))?
+    };
+    if val == 0 {
+        return Err(Error::Protocol("rune unit_subunits must be >= 1".into()));
+    }
+    Ok(val)
+}
+
+/// Format raw Runes subunits using exact integer arithmetic for any protocol
+/// divisibility (`0..=38`) and optional Unicode symbol (defaulting to `¤`).
+pub fn format_subunits(subunits: u128, divisibility: u8, symbol: Option<&str>) -> String {
+    let sym = symbol.filter(|s| !s.is_empty()).unwrap_or(DEFAULT_RUNE_SYMBOL);
+    let div = usize::from(divisibility.min(MAX_DIVISIBILITY));
+    let digits = subunits.to_string();
+    let (whole_raw, frac_raw) = if div == 0 {
+        (digits.as_str(), "")
+    } else if digits.len() <= div {
+        ("0", "")
+    } else {
+        digits.split_at(digits.len() - div)
+    };
+    let frac_padded = if div == 0 {
+        String::new()
+    } else if digits.len() <= div {
+        format!("{}{digits}", "0".repeat(div - digits.len()))
+    } else {
+        frac_raw.to_owned()
+    };
+    let frac_trimmed = frac_padded.trim_end_matches('0');
+    let whole_grouped = group_thousands(whole_raw);
+    if frac_trimmed.is_empty() {
+        format!("{whole_grouped} {sym}")
+    } else {
+        format!("{whole_grouped}.{frac_trimmed} {sym}")
+    }
+}
+
+fn group_thousands(digits: &str) -> String {
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let rem = digits.len() % 3;
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (i >= rem && (i - rem) % 3 == 0) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Serialized size of [`RuneTerms`] in `Base` (`block: u64` + `tx: u32` + `unit_subunits: u128`).
 pub const RUNE_TERMS_BYTES: usize = 8 + 4 + 16;
 
@@ -234,12 +382,15 @@ impl Runestone {
             }
         }
 
-        let push = PushBytesBuf::try_from(payload).expect("runestone payload fits in PushBytesBuf");
-        Builder::new()
+        let mut builder = Builder::new()
             .push_opcode(OP_RETURN)
-            .push_opcode(OP_PUSHNUM_13)
-            .push_slice(push)
-            .into_script()
+            .push_opcode(OP_PUSHNUM_13);
+        for chunk in payload.chunks(MAX_SCRIPT_ELEMENT_SIZE) {
+            let push =
+                PushBytesBuf::try_from(chunk.to_vec()).expect("520-byte chunk fits in PushBytesBuf");
+            builder = builder.push_slice(push);
+        }
+        builder.into_script()
     }
 
     /// Build a zero-value `TxOut` carrying this Runestone.
@@ -708,5 +859,76 @@ mod tests {
             assert_eq!(total_out, total_in, "{bits}-bit payout burned runes");
             assert!(alloc[bits as usize].is_empty(), "exact cap leaves 0 remainder on hub BTC out");
         }
+    }
+
+    #[test]
+    fn high_divisibility_38_chunked_runestone_roundtrips_with_zero_burn() {
+        // Extreme Runes spec: divisibility = 38, unit_subunits = 10^30, 27-bit mainnet payout.
+        // Payload exceeds 520 bytes and must chunk at MAX_SCRIPT_ELEMENT_SIZE cleanly matching ord.
+        let id = RuneId::new(1_050_000, 4_095).unwrap();
+        let unit = parse_unit_subunits("1e30").unwrap();
+        assert_eq!(unit, 10u128.pow(30));
+        let bits = 27u32;
+        let cap_units: u128 = (1u128 << bits) - 1;
+        let mut outputs: Vec<TxOut> = (0..bits).map(|_| p2tr_out(330)).collect();
+        outputs.push(p2tr_out(25_000));
+        let edicts: Vec<Edict> = (0..bits)
+            .map(|i| Edict {
+                id,
+                amount: (1u128 << i).checked_mul(unit).unwrap(),
+                output: i,
+            })
+            .collect();
+        let rs = Runestone { edicts, pointer: Some(bits) };
+        let rs_out = rs.to_txout();
+        assert!(
+            rs_out.script_pubkey.len() > MAX_SCRIPT_ELEMENT_SIZE,
+            "expected >520-byte chunked script, got {} bytes",
+            rs_out.script_pubkey.len()
+        );
+        // Verify every push element in the script is <= 520 bytes.
+        for ins in rs_out.script_pubkey.instructions() {
+            if let Ok(Instruction::PushBytes(pb)) = ins {
+                assert!(pb.len() <= MAX_SCRIPT_ELEMENT_SIZE);
+            }
+        }
+        outputs.push(rs_out);
+        let tx = dummy_tx(outputs);
+        assert_eq!(Runestone::decipher(&tx), Some(Artifact::Runestone(rs)));
+        let total_in = cap_units.checked_mul(unit).unwrap();
+        let alloc = Runestone::simulate(&tx, &BTreeMap::from([(id, total_in)])).unwrap();
+        let total_out: u128 = alloc.iter().filter_map(|m| m.get(&id).copied()).sum();
+        assert_eq!(total_out, total_in);
+    }
+
+    #[test]
+    fn normalize_parse_and_format_any_rune_spec() {
+        assert_eq!(normalize_rune_query("840000:3").unwrap(), "840000:3");
+        assert_eq!(normalize_rune_query("  1:0 ").unwrap(), "1:0");
+        assert_eq!(normalize_rune_query("dog.go.to.the.moon").unwrap(), "DOG•GO•TO•THE•MOON");
+        assert_eq!(normalize_rune_query("UNCOMMON·GOODS").unwrap(), "UNCOMMON•GOODS");
+        assert_eq!(normalize_rune_query("satoshi").unwrap(), "SATOSHI");
+        assert!(normalize_rune_query("0:1").is_err());
+        assert!(normalize_rune_query("•LEADING").is_err());
+        assert!(normalize_rune_query("TRAILING•").is_err());
+        assert!(normalize_rune_query("DOUBLE••SPACER").is_err());
+        assert!(normalize_rune_query(&"A".repeat(29)).is_err());
+
+        assert_eq!(parse_unit_subunits("1").unwrap(), 1);
+        assert_eq!(parse_unit_subunits("100_000_000").unwrap(), 100_000_000);
+        assert_eq!(parse_unit_subunits("10^18").unwrap(), 10u128.pow(18));
+        assert_eq!(parse_unit_subunits("5e30").unwrap(), 5 * 10u128.pow(30));
+        assert!(parse_unit_subunits("0").is_err());
+        assert!(parse_unit_subunits("1e39").is_err());
+
+        assert_eq!(format_subunits(42_001, 0, Some("⧉")), "42,001 ⧉");
+        assert_eq!(format_subunits(42_001, 2, None), "420.01 ¤");
+        assert_eq!(format_subunits(1, 8, Some("₿")), "0.00000001 ₿");
+        assert_eq!(format_subunits(10u128.pow(38), 38, Some("🐕")), "1 🐕");
+        assert_eq!(format_subunits(1, 38, None), format!("0.{}1 ¤", "0".repeat(37)));
+        assert_eq!(
+            format_subunits(u128::MAX, 38, Some("¤")),
+            "3.40282366920938463463374607431768211455 ¤"
+        );
     }
 }

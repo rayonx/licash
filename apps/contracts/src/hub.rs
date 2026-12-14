@@ -194,6 +194,8 @@ pub struct Openings {
     payout: std::sync::OnceLock<Source>,
     /// Optional external `ord` indexer for Runes UTXO selection and verification.
     ord: std::sync::OnceLock<crate::ord::OrdClient>,
+    /// Public Rune denomination advertised in `/info` when Runes mode is enabled.
+    rune_asset: std::sync::OnceLock<licash_api::RuneAsset>,
     keyset: Keyset,
     trust: Trust,
     /// Its terms: set once, with the work they ask
@@ -502,6 +504,7 @@ impl Openings {
             wallet,
             payout: std::sync::OnceLock::new(),
             ord: std::sync::OnceLock::new(),
+            rune_asset: std::sync::OnceLock::new(),
             keyset,
             trust,
             timing: std::sync::RwLock::new(timing),
@@ -866,14 +869,32 @@ impl Openings {
     }
 
     /// Configure Bitcoin Runes collateral backed by an external `ord` server.
+    ///
+    /// Validates `rune` against the hub's maximum offered contract cap so no
+    /// offered quote can overflow `u128` subunits for high-divisibility Runes.
     pub fn with_runes(
         &self,
         ord: crate::ord::OrdClient,
         rune: licash::rune::RuneTerms,
+        asset: licash_api::RuneAsset,
     ) -> Result<()> {
         rune.validate()?;
-        let _ = self.ord.set(ord);
+        anyhow::ensure!(
+            asset.divisibility <= licash::rune::MAX_DIVISIBILITY,
+            "rune divisibility {} exceeds protocol max {}",
+            asset.divisibility,
+            licash::rune::MAX_DIVISIBILITY
+        );
         let mut timing = self.timing.write().unwrap_or_else(|e| e.into_inner());
+        let max_cap = timing.range().max_cap;
+        rune.subunits(max_cap).with_context(|| {
+            format!(
+                "rune {} unit_subunits={} overflows u128 at hub max_cap={max_cap}",
+                asset.spaced_rune, rune.unit_subunits
+            )
+        })?;
+        let _ = self.ord.set(ord);
+        let _ = self.rune_asset.set(asset);
         *timing = timing.with_rune(rune);
         Ok(())
     }
@@ -881,6 +902,11 @@ impl Openings {
     /// Configured `ord` client, if Runes mode is enabled.
     pub fn ord(&self) -> Option<&crate::ord::OrdClient> {
         self.ord.get()
+    }
+
+    /// Public Runes denomination advertised by this hub, if Runes mode is enabled.
+    pub fn rune_asset(&self) -> Option<licash_api::RuneAsset> {
+        self.rune_asset.get().cloned()
     }
 
     /// Lend holders as much as `lending` says, of the contracts opening
@@ -2619,6 +2645,7 @@ mod tests {
             wallet: source,
             payout: std::sync::OnceLock::new(),
             ord: std::sync::OnceLock::new(),
+            rune_asset: std::sync::OnceLock::new(),
             keyset,
             trust: crate::trust(profile).unwrap(),
             timing: std::sync::RwLock::new(Timing::of(profile, terms::RANGE).unwrap()),

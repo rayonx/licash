@@ -29,7 +29,8 @@ export const hubSub = (url: string) => `hub:${encodeURIComponent(url)}`;
 /** What a hub charges, in a line: `Fee 1 sat + 0.1% · Contracts`, as Android's `about`. */
 export function aboutHub(hub: Hub): string {
   const fee = paying(hub);
-  return [fee === "None" ? "No fee" : `Fee ${fee}`, hub.contracts ? "Contracts" : null].filter(Boolean).join(" · ");
+  const asset = hub.rune ? `${hub.rune.spaced_rune} (${hub.rune.symbol || "¤"})` : null;
+  return [asset, fee === "None" ? "No fee" : `Fee ${fee}`, hub.contracts ? "Contracts" : null].filter(Boolean).join(" · ");
 }
 
 /** A found hub in a line: what it charges, and where the money can go out when its neighbours say. */

@@ -535,6 +535,10 @@ async fn info(State((hub, services)): State<(Arc<Hub>, Services)>) -> Answer<Inf
         info.features
             .push(licash_api::FEATURE_FORCED_DISPUTES.into());
     }
+    info.rune = services
+        .contracts
+        .as_ref()
+        .and_then(|openings| openings.rune_asset());
     info.contracts = services.contracts.map(|openings| openings.advertise());
     info.relays = services.relays;
     info.software = Some(licash_api::Software {

@@ -184,6 +184,17 @@ export interface Hub {
   refund_fee: Rate;
   /** The vaults the hub opens, as it offers them now; null if it opens none (crates/licash-api `Info::contracts`). */
   contracts: Contracts | null;
+  /** Bitcoin Rune denomination for Runes-backed hubs; absent/null for standard BTC hubs. */
+  rune?: RuneAsset | null;
+}
+
+/** Public Bitcoin Runes denomination advertised by a Runes-backed hub (any spec: divisibility 0..=38, exact u128 unit_subunits). */
+export interface RuneAsset {
+  id: string;
+  spaced_rune: string;
+  divisibility: number;
+  symbol?: string | null;
+  unit_subunits: string;
 }
 
 /**
