@@ -139,6 +139,7 @@ impl OrdClient {
     pub fn new(base_url: impl Into<String>) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
         ensure!(!base_url.is_empty(), "empty ord URL");
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
@@ -325,6 +326,12 @@ impl OrdClient {
                 "funding input {} is already spent according to ord",
                 inp.previous_output
             );
+            ensure!(
+                info.inscriptions.is_empty(),
+                "funding input {} carries inscription(s) {:?}; refusing to risk burning/transferring them",
+                inp.previous_output,
+                info.inscriptions
+            );
             for (name, amt) in info.runes {
                 let id = self.rune_id_of(&name).await?;
                 let entry = input_runes.entry(id).or_insert(0);
@@ -417,5 +424,212 @@ mod tests {
         assert_eq!(parsed_rune.id, "194:1");
         assert_eq!(parsed_rune.entry.spaced_rune, "UNCOMMON•GOODS");
         assert_eq!(pct_encode_segment("UNCOMMON•GOODS"), "UNCOMMON%E2%80%A2GOODS");
+    }
+    #[tokio::test]
+    async fn verify_funding_rejects_malicious_funding_and_accepts_clean() {
+        use axum::{extract::Path as AxPath, routing::get, Json, Router};
+        use bitcoin::absolute::LockTime;
+        use bitcoin::hashes::Hash;
+        use bitcoin::opcodes::all::{OP_PUSHNUM_13, OP_RETURN};
+        use bitcoin::script::{Builder, PushBytesBuf};
+        use bitcoin::transaction::Version;
+        use bitcoin::{Amount, ScriptBuf, Sequence, TxIn, TxOut, Txid, Witness};
+        use licash::rune::{encode_varint, Edict};
+        use std::sync::Arc;
+
+        let p2tr = || {
+            let mut b = vec![0x51u8, 0x20];
+            b.extend_from_slice(&[0x33u8; 32]);
+            ScriptBuf::from_bytes(b)
+        };
+        let txid_a = Txid::from_byte_array([0x11; 32]);
+        let txid_b = Txid::from_byte_array([0x22; 32]);
+        let txid_insc = Txid::from_byte_array([0x33; 32]);
+        let txid_wrong = Txid::from_byte_array([0x44; 32]);
+        let txid_mixed = Txid::from_byte_array([0x55; 32]);
+
+        let op_clean = OutPoint { txid: txid_a, vout: 0 };
+        let op_btc = OutPoint { txid: txid_b, vout: 0 };
+        let op_insc = OutPoint { txid: txid_insc, vout: 0 };
+        let op_wrong = OutPoint { txid: txid_wrong, vout: 0 };
+        let op_mixed = OutPoint { txid: txid_mixed, vout: 0 };
+
+        let mut outputs_map = std::collections::HashMap::new();
+        outputs_map.insert(op_clean.to_string(), serde_json::json!({
+            "indexed": true, "spent": false, "value": 10000, "inscriptions": [],
+            "runes": { "COMMON•GOODS•MOCK": { "amount": 20000000000u64, "divisibility": 8 } }
+        }));
+        outputs_map.insert(op_btc.to_string(), serde_json::json!({
+            "indexed": true, "spent": false, "value": 100000, "inscriptions": [], "runes": {}
+        }));
+        outputs_map.insert(op_insc.to_string(), serde_json::json!({
+            "indexed": true, "spent": false, "value": 10000,
+            "inscriptions": ["9a4b40720406e87cc32a7ea7bda823de2a0a908342048173ccfdcc00c8476a68i0"],
+            "runes": {}
+        }));
+        outputs_map.insert(op_wrong.to_string(), serde_json::json!({
+            "indexed": true, "spent": false, "value": 10000, "inscriptions": [],
+            "runes": { "WRONG•RUNE": { "amount": 20000000000u64, "divisibility": 8 } }
+        }));
+        outputs_map.insert(op_mixed.to_string(), serde_json::json!({
+            "indexed": true, "spent": false, "value": 10000, "inscriptions": [],
+            "runes": {
+                "COMMON•GOODS•MOCK": { "amount": 20000000000u64, "divisibility": 8 },
+                "WRONG•RUNE": { "amount": 777u64, "divisibility": 0 }
+            }
+        }));
+        let outputs_map = Arc::new(outputs_map);
+        let om = outputs_map.clone();
+
+        let app = Router::new()
+            .route(
+                "/output/{op}",
+                get(move |AxPath(op): AxPath<String>| {
+                    let om = om.clone();
+                    async move { Json(om.get(&op).cloned().unwrap_or_else(|| serde_json::json!({"indexed": false}))) }
+                }),
+            )
+            .route(
+                "/rune/{spec}",
+                get(|AxPath(spec): AxPath<String>| async move {
+                    if spec == "194:2" || spec.contains("COMMON") {
+                        Json(serde_json::json!({
+                            "id": "194:2",
+                            "entry": { "spaced_rune": "COMMON•GOODS•MOCK", "divisibility": 8 }
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "id": "194:99",
+                            "entry": { "spaced_rune": "WRONG•RUNE", "divisibility": 0 }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ord = OrdClient::new(format!("http://{addr}")).unwrap();
+        let rt = RuneTerms { id: RuneId::new(194, 2).unwrap(), unit_subunits: 100_000 };
+        let cap_units = 131_071u32;
+        let cap_sub = rt.subunits(cap_units).unwrap();
+
+        let mk_tx = |ins: Vec<OutPoint>, outs: Vec<TxOut>| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: ins.into_iter().map(|op| TxIn {
+                previous_output: op,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }).collect(),
+            output: outs,
+        };
+
+        // 1. Clean funding tx (exact cap_sub to F:0, change to F:1, zero burn) -> ACCEPTED
+        let clean_rs = Runestone {
+            edicts: vec![Edict { id: rt.id, amount: cap_sub, output: 0 }],
+            pointer: Some(1),
+        };
+        let clean_tx = mk_tx(
+            vec![op_btc, op_clean],
+            vec![
+                TxOut { value: Amount::from_sat(100_000), script_pubkey: p2tr() },
+                TxOut { value: Amount::from_sat(330), script_pubkey: p2tr() },
+                clean_rs.to_txout(),
+            ],
+        );
+        assert_eq!(ord.verify_funding(&clean_tx, rt, cap_units).await.unwrap(), cap_sub);
+
+        // 2. Short by 1 subunit -> REJECTED
+        let short_rs = Runestone {
+            edicts: vec![Edict { id: rt.id, amount: cap_sub - 1, output: 0 }],
+            pointer: Some(1),
+        };
+        let short_tx = mk_tx(
+            vec![op_btc, op_clean],
+            vec![
+                TxOut { value: Amount::from_sat(100_000), script_pubkey: p2tr() },
+                TxOut { value: Amount::from_sat(330), script_pubkey: p2tr() },
+                short_rs.to_txout(),
+            ],
+        );
+        assert!(ord.verify_funding(&short_tx, rt, cap_units).await.is_err());
+
+        // 3. Wrong Rune ID in inputs -> REJECTED
+        let wrong_tx = mk_tx(
+            vec![op_btc, op_wrong],
+            vec![
+                TxOut { value: Amount::from_sat(100_000), script_pubkey: p2tr() },
+                TxOut { value: Amount::from_sat(330), script_pubkey: p2tr() },
+                clean_rs.to_txout(),
+            ],
+        );
+        assert!(ord.verify_funding(&wrong_tx, rt, cap_units).await.is_err());
+
+        // 4. Piggybacked foreign Rune routed onto F:0 (pointer=0) -> REJECTED
+        let piggy_rs = Runestone {
+            edicts: vec![Edict { id: rt.id, amount: cap_sub, output: 0 }],
+            pointer: Some(0),
+        };
+        let piggy_tx = mk_tx(
+            vec![op_btc, op_mixed],
+            vec![
+                TxOut { value: Amount::from_sat(100_000), script_pubkey: p2tr() },
+                TxOut { value: Amount::from_sat(330), script_pubkey: p2tr() },
+                piggy_rs.to_txout(),
+            ],
+        );
+        assert!(ord.verify_funding(&piggy_tx, rt, cap_units).await.is_err());
+
+        // 5. Inscribed input -> REJECTED
+        let insc_tx = mk_tx(
+            vec![op_insc, op_clean],
+            vec![
+                TxOut { value: Amount::from_sat(100_000), script_pubkey: p2tr() },
+                TxOut { value: Amount::from_sat(330), script_pubkey: p2tr() },
+                clean_rs.to_txout(),
+            ],
+        );
+        assert!(ord.verify_funding(&insc_tx, rt, cap_units).await.is_err());
+
+        // 6. Silent burn via pointer targeting OP_RETURN (vout 2) -> REJECTED
+        let burn_rs = Runestone {
+            edicts: vec![Edict { id: rt.id, amount: cap_sub, output: 0 }],
+            pointer: Some(2),
+        };
+        let burn_tx = mk_tx(
+            vec![op_btc, op_clean],
+            vec![
+                TxOut { value: Amount::from_sat(100_000), script_pubkey: p2tr() },
+                TxOut { value: Amount::from_sat(330), script_pubkey: p2tr() },
+                burn_rs.to_txout(),
+            ],
+        );
+        assert!(ord.verify_funding(&burn_tx, rt, cap_units).await.is_err());
+
+        // 7. Cenotaph Runestone (unrecognized even tag 24) -> REJECTED
+        let mut bad_payload = Vec::new();
+        encode_varint(24, &mut bad_payload);
+        encode_varint(1, &mut bad_payload);
+        let bad_spk = Builder::new()
+            .push_opcode(OP_RETURN)
+            .push_opcode(OP_PUSHNUM_13)
+            .push_slice(PushBytesBuf::try_from(bad_payload).unwrap())
+            .into_script();
+        let ceno_tx = mk_tx(
+            vec![op_btc, op_clean],
+            vec![
+                TxOut { value: Amount::from_sat(100_000), script_pubkey: p2tr() },
+                TxOut { value: Amount::from_sat(330), script_pubkey: p2tr() },
+                TxOut { value: Amount::ZERO, script_pubkey: bad_spk },
+            ],
+        );
+        assert!(ord.verify_funding(&ceno_tx, rt, cap_units).await.is_err());
+
+        srv.abort();
     }
 }

@@ -980,7 +980,7 @@ pub fn sweep_owned_runes(
 /// above `fee` is at least `2 * dust`, emits a `dust`-sat Runes carrier at
 /// `vout 0` and a clean BTC-only change output at `vout 1`.
 #[allow(clippy::too_many_arguments)]
-pub fn sweep_owned_runes_with_fee(
+pub fn build_runes_sweep_unsigned(
     owned: &[Owned],
     coins: &[(OutPoint, TxOut)],
     extra: &[(OutPoint, TxOut)],
@@ -988,8 +988,7 @@ pub fn sweep_owned_runes_with_fee(
     wire: &[Vec<u8>],
     to: ScriptBuf,
     rate: FeeRate,
-    mut sign_extra: impl FnMut(&Transaction, &[TxOut], usize) -> Result<lichen_btc::bitcoin::Witness>,
-) -> Result<Option<Transaction>> {
+) -> Result<Option<(Transaction, Vec<TxOut>, usize)>> {
     ensure!(
         !owned.is_empty() || !coins.is_empty(),
         "no owned outputs"
@@ -1068,7 +1067,8 @@ pub fn sweep_owned_runes_with_fee(
             script_pubkey: to,
         }]
     };
-    // Pass 2 (final signing): sign every input once against the final txid.
+    // Pass 2: sign contract inputs against the final txid, leaving `extra`
+    // inputs empty so either a sync or async wallet signer can sign them once.
     for inp in &mut tx.input {
         inp.witness = lichen_btc::bitcoin::Witness::new();
     }
@@ -1079,12 +1079,34 @@ pub fn sweep_owned_runes_with_fee(
     for i in owned.len()..extra_start {
         sign_fee_input(key, &mut tx, i, &prevouts)?;
     }
+    Ok(Some((tx, prevouts, extra_start)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_owned_runes_with_fee(
+    owned: &[Owned],
+    coins: &[(OutPoint, TxOut)],
+    extra: &[(OutPoint, TxOut)],
+    key: &Keypair,
+    wire: &[Vec<u8>],
+    to: ScriptBuf,
+    rate: FeeRate,
+    mut sign_extra: impl FnMut(&Transaction, &[TxOut], usize) -> Result<lichen_btc::bitcoin::Witness>,
+) -> Result<Option<Transaction>> {
+    let Some((mut tx, prevouts, extra_start)) =
+        build_runes_sweep_unsigned(owned, coins, extra, key, wire, to, rate)?
+    else {
+        return Ok(None);
+    };
+    let mut unsigned = tx.clone();
+    for inp in &mut unsigned.input {
+        inp.witness = lichen_btc::bitcoin::Witness::new();
+    }
     for i in extra_start..tx.input.len() {
         tx.input[i].witness = sign_extra(&unsigned, &prevouts, i)?;
     }
     Ok(Some(tx))
 }
-
 fn sweep_owned_inner(
     owned: &[Owned],
     coins: &[(OutPoint, TxOut)],

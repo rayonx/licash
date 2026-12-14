@@ -1003,4 +1003,75 @@ mod tests {
             another.public_inputs(&journal)
         );
     }
+    #[test]
+    fn runes_fold_boundaries_zero_one_and_fee_spike() {
+        use bitcoin::absolute::LockTime;
+        use bitcoin::transaction::Version;
+        use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
+        use licash::rune::{Artifact, RuneId, RuneTerms, Runestone};
+        use licash_contract::graph::{build, contract_output, draft_hmsg};
+        use licash_contract::keys::{HolderKeys, HubKeys};
+        use std::collections::BTreeMap;
+
+        let id = [0x77u8; 32];
+        let mut parts = licash_contract::opening::testing::base_at(&id, licash::recovery::RUNES_FROM)
+            .parts()
+            .clone();
+        let rune = RuneTerms {
+            id: RuneId::new(194, 2).unwrap(),
+            unit_subunits: 100_000,
+        };
+        let cap: u32 = 131_071;
+        parts.cap = cap;
+        parts.graph.bits = 17;
+        parts.graph.low_bits = 0;
+        parts.graph.deposit_units = 12;
+        parts.graph.reserve_alice = 0;
+        parts.graph.reserve_hub = 100_000;
+        parts.rune = Some(rune);
+        let base = licash::base::Base::new(parts).unwrap();
+
+        let holder = HolderKeys::derive(&[5; 32], &id);
+        let hub = HubKeys::for_graph(&[6; 32], licash::recovery::RUNES_FROM);
+        let hmsg = draft_hmsg(2);
+        let babe = build(&base, &holder.public(), &hub.public(), hmsg).unwrap();
+        let funding = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![contract_output(&babe).unwrap()],
+        };
+
+        let cap_sub = rune.subunits(cap).unwrap();
+        let in_map = BTreeMap::from([(rune.id, cap_sub)]);
+
+        // 1. b = 0: 1 output, NO Runestone -> 100% Runes route to Hub (vout 0) via default allocation.
+        let f0 = fold(&babe, &funding, Amount::ZERO, Amount::from_sat(150)).unwrap();
+        assert_eq!(f0.tx.output.len(), 1);
+        assert!(Runestone::decipher(&f0.tx).is_none());
+        let a0 = Runestone::simulate(&f0.tx, &in_map).unwrap();
+        assert_eq!(a0[0].get(&rune.id), Some(&cap_sub));
+
+        // 2. b = 1 (sub-dust in pure-BTC slim): 3 outputs (330-sat Alice carrier + Hub remainder + Runestone).
+        let f1 = fold(&babe, &funding, Amount::from_sat(1), Amount::from_sat(180)).unwrap();
+        assert_eq!(f1.tx.output.len(), 3);
+        assert_eq!(f1.tx.output[0].value, Amount::from_sat(330));
+        assert!(matches!(Runestone::decipher(&f1.tx), Some(Artifact::Runestone(_))));
+        let a1 = Runestone::simulate(&f1.tx, &in_map).unwrap();
+        assert_eq!(a1[0].get(&rune.id), Some(&rune.subunits(1).unwrap()));
+        assert_eq!(a1[1].get(&rune.id), Some(&rune.subunits(cap - 1).unwrap()));
+        assert!(a1[2].is_empty());
+
+        // 3. Fee-spike boundary: a fee that pushes Hub BTC remainder below 330-sat dust is refused cleanly.
+        let spike_fee = Amount::from_sat(100_000 - 330 - 329); // leaves 329 sat < 330 dust
+        assert!(fold(&babe, &funding, Amount::from_sat(1), spike_fee).is_err());
+        let ok_fee = Amount::from_sat(100_000 - 330 - 330); // leaves exact 330 sat dust
+        let f_edge = fold(&babe, &funding, Amount::from_sat(1), ok_fee).unwrap();
+        assert_eq!(f_edge.tx.output[1].value, Amount::from_sat(330));
+    }
 }

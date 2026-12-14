@@ -294,6 +294,15 @@ async fn open_once<T: Transport, C: Chain>(
     let least = ask.cap.unwrap_or(0);
     let free = free(wallet, &store)?;
     let is_runes = least_offer.quote.rune.is_some();
+    // Guard against UTXO poisoning: when opening a Runes contract and an `ord`
+    // indexer is configured, filter out any wallet UTXOs carrying Runes or
+    // inscriptions so Alice never accidentally hands over or burns collectibles
+    // as her BTC opening fee coin.
+    let free = if is_runes {
+        btc_only_coins(free).await
+    } else {
+        free
+    };
     let (coin, fitted) = if is_runes {
         // For Runes contracts, Alice's deposit coin pays only the BTC opening fee
         // (and optional reserve_alice == 0); the Rune pool is funded via `ord`.
@@ -1484,6 +1493,44 @@ fn funded_notes<T: Transport>(
 
 /// The coins of `wallet` free to deposit: unspent and no other
 /// contract's deposit.
+/// Filter `coins` to confirmed BTC-only UTXOs (zero Runes, zero inscriptions)
+/// via `LICASH_ORD_URL` when configured. If `LICASH_ORD_URL` is unset (or built
+/// without the `node` feature), returns `coins` unchanged.
+pub(crate) async fn btc_only_coins(
+    coins: Vec<licash_wallet::SilentCoin>,
+) -> Vec<licash_wallet::SilentCoin> {
+    #[cfg(feature = "node")]
+    {
+        let ord = std::env::var("LICASH_ORD_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .and_then(|u| crate::ord::OrdClient::new(&u).ok());
+        if let Some(ord) = ord {
+            let mut clean = Vec::with_capacity(coins.len());
+            for coin in coins {
+                match ord.is_btc_only(coin.outpoint).await {
+                    Ok(true) => clean.push(coin),
+                    Ok(false) => {
+                        tracing::info!(
+                            outpoint = %coin.outpoint,
+                            value = coin.value,
+                            "skipping non-BTC-only wallet UTXO (carries Runes or inscription)"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            outpoint = %coin.outpoint,
+                            "skipping wallet UTXO that failed ord BTC-only check: {e:#}"
+                        );
+                    }
+                }
+            }
+            return clean;
+        }
+    }
+    coins
+}
+
 fn free<T: Transport>(wallet: &Wallet<T>, store: &Store) -> Result<Vec<SilentCoin>> {
     let taken: Vec<OutPoint> = store
         .list()?

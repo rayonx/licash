@@ -1330,7 +1330,7 @@ mod tests {
 
         for term_name in ["request_timeout", "respond_timeout", "contest_timeout", "success", "failure"] {
             let p = named(term_name);
-            let rs = match Runestone::decipher(&p.tx) {
+            let _rs = match Runestone::decipher(&p.tx) {
                 Some(Artifact::Runestone(rs)) => rs,
                 other => panic!("{term_name} expected Runestone, got {other:?}"),
             };
@@ -1384,5 +1384,146 @@ mod tests {
         assert_eq!(sweep.output.len(), 1);
         assert_eq!(sweep.output[0].script_pubkey, to);
         assert!(Runestone::decipher(&sweep).is_none());
+    }
+    /// Extreme game-theory Runes payout & sweep boundaries across a full 17-bit
+    /// slim graph (`cap = 131_071`, `unit_subunits = 100_000`):
+    /// - `b = 0`: Alice owns 0 bits; Hub sweeps ALL 17 bits + wallet BTC fee coin (18 inputs)
+    ///   via `build_runes_sweep_unsigned` into 330-sat Runes carrier (`vout 0`) + clean BTC change (`vout 1`).
+    /// - `b = 1`: sub-dust single-bit claim succeeds (1 unit Alice, 131_070 units Hub).
+    /// - `b = cap = 131_071` (max Hamming weight, all 17 bits): Alice sweeps 18 inputs with zero burn.
+    /// - Contested `success` (`b' = 5_001`): Alice sweeps 5_001 units + Hub sweeps 126_070 units = exact cap.
+    #[test]
+    fn runes_extreme_claims_and_bidirectional_sweeps() {
+        use std::collections::BTreeMap;
+        use licash::rune::{RuneId, RuneTerms, Runestone};
+        use lichen_contract::{payout::Word, Role};
+
+        let id = [0x42u8; 32];
+        let mut parts = crate::opening::testing::base_at(&id, licash::recovery::RUNES_FROM)
+            .parts()
+            .clone();
+        let rune = RuneTerms {
+            id: RuneId::new(194, 2).unwrap(),
+            unit_subunits: 100_000,
+        };
+        let cap: u32 = 131_071;
+        parts.cap = cap;
+        parts.graph.bits = 17;
+        parts.graph.low_bits = 0;
+        parts.graph.deposit_units = 12;
+        parts.graph.reserve_alice = 0;
+        parts.graph.reserve_hub = 100_000;
+        parts.rune = Some(rune);
+        let base = licash::base::Base::new(parts).unwrap();
+
+        let holder_keys = HolderKeys::derive(&[3; 32], &id);
+        let hub_keys = HubKeys::for_graph(&[4; 32], licash::recovery::RUNES_FROM);
+        let babe = build(&base, &holder_keys.public(), &hub_keys.public(), draft_hmsg(2)).unwrap();
+        let set = babe.presign(OutPoint::null()).unwrap();
+        let rt = &set.iter().find(|p| p.name == "request_timeout").unwrap().tx;
+        let success = &set.iter().find(|p| p.name == "success").unwrap().tx;
+
+        let cap_subunits = rune.subunits(cap).unwrap();
+        let payout_alloc = |tx: &lichen_btc::bitcoin::Transaction| {
+            Runestone::simulate(tx, &BTreeMap::from([(rune.id, cap_subunits)])).unwrap()
+        };
+        let sum_owned_subunits = |alloc: &[BTreeMap<RuneId, u128>], owned: &[lichen_contract::Owned]| -> u128 {
+            owned
+                .iter()
+                .filter_map(|o| alloc.get(o.op.vout as usize).and_then(|m| m.get(&rune.id).copied()))
+                .sum()
+        };
+
+        let alice_fee_coin = (
+            OutPoint { txid: <lichen_btc::bitcoin::Txid as lichen_btc::bitcoin::hashes::Hash>::from_byte_array([0xA1; 32]), vout: 0 },
+            TxOut { value: Amount::from_sat(100_000), script_pubkey: crate::dispute::fee_script(&holder_keys.party.payment).unwrap() },
+        );
+        let hub_extra_coin = (
+            OutPoint { txid: <lichen_btc::bitcoin::Txid as lichen_btc::bitcoin::hashes::Hash>::from_byte_array([0xB2; 32]), vout: 0 },
+            TxOut { value: Amount::from_sat(100_000), script_pubkey: hub_keys.party.public().payout_spk.clone() },
+        );
+        let rate = lichen_btc::bitcoin::FeeRate::from_sat_per_vb_u32(2);
+
+        // 1. b = 0 -> Alice owns 0 bits; Hub sweeps ALL 17 bits + 1 wallet fee coin (18 inputs -> 2 outputs)
+        let alloc_rt = payout_alloc(rt);
+        let alice_0 = babe.core().owned(rt, &holder_keys.public().b_key, Role::User, Word::new(0), Role::User).unwrap();
+        let hub_0 = babe.core().owned(rt, &holder_keys.public().b_key, Role::User, Word::new(0), Role::Hub).unwrap();
+        assert_eq!(alice_0.len(), 0);
+        assert_eq!(hub_0.len(), 17);
+        assert_eq!(sum_owned_subunits(&alloc_rt, &hub_0), cap_subunits);
+        let wire_0 = HubProves::b_wire(&holder_keys.b.sign(&0u32.to_be_bytes()).unwrap());
+        let (hub_tx0, _, extra_start0) = crate::dispute::build_runes_sweep_unsigned(
+            &hub_0,
+            &[],
+            &[hub_extra_coin.clone()],
+            &hub_keys.party.payment,
+            &wire_0,
+            hub_keys.party.public().payout_spk.clone(),
+            rate,
+        )
+        .unwrap()
+        .expect("hub 17-bit sweep must succeed");
+        assert_eq!(extra_start0, 17);
+        assert_eq!(hub_tx0.input.len(), 18);
+        assert_eq!(hub_tx0.output.len(), 2);
+        assert_eq!(hub_tx0.output[0].value, Amount::from_sat(330));
+        assert!(Runestone::decipher(&hub_tx0).is_none());
+        let sim_hub0 = Runestone::simulate(&hub_tx0, &BTreeMap::from([(rune.id, cap_subunits)])).unwrap();
+        assert_eq!(sim_hub0[0].get(&rune.id), Some(&cap_subunits));
+        assert!(sim_hub0[1].is_empty(), "hub BTC change vout 1 must carry 0 runes");
+
+        // 2. b = 1 (sub-dust single bit) -> Alice 1 bit (1 unit), Hub 16 bits (131_070 units)
+        let alice_1 = babe.core().owned(rt, &holder_keys.public().b_key, Role::User, Word::new(1), Role::User).unwrap();
+        let hub_1 = babe.core().owned(rt, &holder_keys.public().b_key, Role::User, Word::new(1), Role::Hub).unwrap();
+        assert_eq!((alice_1.len(), hub_1.len()), (1, 16));
+        assert_eq!(sum_owned_subunits(&alloc_rt, &alice_1), rune.subunits(1).unwrap());
+        assert_eq!(sum_owned_subunits(&alloc_rt, &hub_1), rune.subunits(cap - 1).unwrap());
+
+        // 3. b = cap = 131_071 (max Hamming weight, ALL 17 bits!) -> Alice sweeps 18 inputs, Hub owns 0
+        let alice_max = babe.core().owned(rt, &holder_keys.public().b_key, Role::User, Word::new(cap), Role::User).unwrap();
+        let hub_max = babe.core().owned(rt, &holder_keys.public().b_key, Role::User, Word::new(cap), Role::Hub).unwrap();
+        assert_eq!((alice_max.len(), hub_max.len()), (17, 0));
+        let wire_max = HubProves::b_wire(&holder_keys.b.sign(&cap.to_be_bytes()).unwrap());
+        let alice_tx_max = crate::dispute::sweep_owned_runes(
+            &alice_max,
+            &[alice_fee_coin.clone()],
+            &holder_keys.party.payment,
+            &wire_max,
+            holder_keys.party.public().payout_spk.clone(),
+            rate,
+        )
+        .unwrap()
+        .expect("alice 17-bit max-cap sweep must succeed");
+        assert_eq!(alice_tx_max.input.len(), 18);
+        assert!(Runestone::decipher(&alice_tx_max).is_none());
+        let sim_amax = Runestone::simulate(&alice_tx_max, &BTreeMap::from([(rune.id, cap_subunits)])).unwrap();
+        assert_eq!(sim_amax[0].get(&rune.id), Some(&cap_subunits));
+
+        // 4. Contested `success` payout (Hub proves b' = 5_001 against cheating Alice):
+        // Alice sweeps 5_001 units + Hub sweeps 126_070 units -> exact cap, zero burn.
+        let alloc_succ = payout_alloc(success);
+        let b_prime: u32 = 5_001;
+        let alice_s = babe.core().owned(success, &hub_keys.public().b_key, Role::Hub, Word::new(b_prime), Role::User).unwrap();
+        let hub_s = babe.core().owned(success, &hub_keys.public().b_key, Role::Hub, Word::new(b_prime), Role::Hub).unwrap();
+        let a_sub = sum_owned_subunits(&alloc_succ, &alice_s);
+        let h_sub = sum_owned_subunits(&alloc_succ, &hub_s);
+        assert_eq!(a_sub, rune.subunits(b_prime).unwrap());
+        assert_eq!(h_sub, rune.subunits(cap - b_prime).unwrap());
+        assert_eq!(a_sub + h_sub, cap_subunits);
+        let wire_bp = HubProves::b_wire(&hub_keys.b.sign(&b_prime.to_be_bytes()).unwrap());
+        let (hub_tx_s, _, _) = crate::dispute::build_runes_sweep_unsigned(
+            &hub_s,
+            &[],
+            &[hub_extra_coin],
+            &hub_keys.party.payment,
+            &wire_bp,
+            hub_keys.party.public().payout_spk.clone(),
+            rate,
+        )
+        .unwrap()
+        .expect("hub contested sweep must succeed");
+        assert_eq!(hub_tx_s.input.len(), hub_s.len() + 1);
+        assert_eq!(hub_tx_s.output.len(), 2);
+        assert_eq!(hub_tx_s.output[0].value, Amount::from_sat(330));
     }
 }

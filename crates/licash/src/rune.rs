@@ -598,4 +598,115 @@ mod tests {
             Some(Artifact::Cenotaph(Flaw::EdictOutput))
         );
     }
+    #[test]
+    fn rune_terms_and_id_extreme_boundaries() {
+        // block == 0 with tx > 0 is forbidden by Runes spec
+        assert_eq!(RuneId::new(0, 1), None);
+        assert_eq!(RuneId::new(0, 0), Some(RuneId { block: 0, tx: 0 }));
+
+        // Max u64 block + u32 tx roundtrip through LEB128 varints and Base bytes
+        let max_id = RuneId::new(u64::MAX, u32::MAX).unwrap();
+        let terms = RuneTerms {
+            id: max_id,
+            unit_subunits: u128::MAX,
+        };
+        assert_eq!(RuneTerms::from_bytes(&terms.to_bytes()).unwrap(), terms);
+        assert_eq!(terms.subunits(1).unwrap(), u128::MAX);
+        assert!(terms.subunits(2).is_err(), "u128::MAX * 2 must overflow cleanly");
+
+        // Zero block or zero unit_subunits rejected
+        assert!(RuneTerms { id: RuneId { block: 0, tx: 0 }, unit_subunits: 1 }.validate().is_err());
+        assert!(RuneTerms { id: RuneId::new(194, 2).unwrap(), unit_subunits: 0 }.validate().is_err());
+    }
+
+    #[test]
+    fn cenotaph_and_op_return_burn_attacks() {
+        let id_a = RuneId::new(194, 2).unwrap();
+        let id_b = RuneId::new(840_000, 3).unwrap();
+
+        // 1. Unrecognized even tag (tag 24) -> Cenotaph
+        let mut p1 = Vec::new();
+        encode_varint(24, &mut p1);
+        encode_varint(1, &mut p1);
+        let s1 = Builder::new()
+            .push_opcode(OP_RETURN)
+            .push_opcode(OP_PUSHNUM_13)
+            .push_slice(PushBytesBuf::try_from(p1).unwrap())
+            .into_script();
+        let tx1 = dummy_tx(vec![p2tr_out(330), TxOut { value: Amount::ZERO, script_pubkey: s1 }]);
+        assert_eq!(Runestone::decipher(&tx1), Some(Artifact::Cenotaph(Flaw::UnrecognizedEvenTag)));
+        assert_eq!(Runestone::simulate(&tx1, &BTreeMap::from([(id_a, 500)])), Err(Flaw::UnrecognizedEvenTag));
+
+        // 2. Truncated varint (trailing continuation bit 0x80) -> Cenotaph(Flaw::Varint)
+        let s2 = Builder::new()
+            .push_opcode(OP_RETURN)
+            .push_opcode(OP_PUSHNUM_13)
+            .push_slice(PushBytesBuf::try_from(vec![0x80u8]).unwrap())
+            .into_script();
+        let tx2 = dummy_tx(vec![p2tr_out(330), TxOut { value: Amount::ZERO, script_pubkey: s2 }]);
+        assert_eq!(Runestone::decipher(&tx2), Some(Artifact::Cenotaph(Flaw::Varint)));
+
+        // 3. Trailing edict integers (not a multiple of 4 after TAG_BODY) -> Cenotaph(Flaw::TrailingIntegers)
+        let mut p3 = Vec::new();
+        for v in [0u128, 194, 2, 100] {
+            encode_varint(v, &mut p3);
+        }
+        let s3 = Builder::new()
+            .push_opcode(OP_RETURN)
+            .push_opcode(OP_PUSHNUM_13)
+            .push_slice(PushBytesBuf::try_from(p3).unwrap())
+            .into_script();
+        let tx3 = dummy_tx(vec![p2tr_out(330), TxOut { value: Amount::ZERO, script_pubkey: s3 }]);
+        assert_eq!(Runestone::decipher(&tx3), Some(Artifact::Cenotaph(Flaw::TrailingIntegers)));
+
+        // 4. Silent burn via pointer pointing at the OP_RETURN output itself (vout 1):
+        // valid Runestone, but simulate() accurately shows total output runes == 0 < input!
+        let burn_rs = Runestone { edicts: vec![], pointer: Some(1) };
+        let tx4 = dummy_tx(vec![p2tr_out(330), burn_rs.to_txout()]);
+        let alloc4 = Runestone::simulate(&tx4, &BTreeMap::from([(id_a, 1_000)])).unwrap();
+        assert!(alloc4[0].is_empty() && alloc4[1].is_empty(), "pointer to OP_RETURN must model burn");
+
+        // 5. Broadcast edict (output == tx.output.len(), amount == 0) divides evenly across non-OP_RETURN
+        // outputs with remainder to earliest outputs, while foreign Rune routes cleanly to pointer.
+        let bc_rs = Runestone {
+            edicts: vec![Edict { id: id_a, amount: 0, output: 3 }],
+            pointer: Some(1),
+        };
+        let tx5 = dummy_tx(vec![p2tr_out(330), p2tr_out(330), bc_rs.to_txout()]);
+        let alloc5 = Runestone::simulate(&tx5, &BTreeMap::from([(id_a, 5), (id_b, 99)])).unwrap();
+        assert_eq!(alloc5[0].get(&id_a), Some(&3));
+        assert_eq!(alloc5[1].get(&id_a), Some(&2));
+        assert_eq!(alloc5[1].get(&id_b), Some(&99));
+        assert!(alloc5[2].is_empty());
+    }
+
+    #[test]
+    fn runestone_scaling_stays_compact_through_24_bits() {
+        let id = RuneId::new(840_000, 3).unwrap();
+        let unit = 100_000u128;
+        for bits in [17u32, 20, 24] {
+            let cap_units: u128 = (1u128 << bits) - 1;
+            let mut outputs: Vec<TxOut> = (0..bits).map(|_| p2tr_out(330)).collect();
+            outputs.push(p2tr_out(25_000)); // hub BTC remainder at vout = bits
+            let edicts: Vec<Edict> = (0..bits)
+                .map(|i| Edict { id, amount: (1u128 << i) * unit, output: i })
+                .collect();
+            let rs = Runestone { edicts, pointer: Some(bits) };
+            let rs_out = rs.to_txout();
+            // Delta-encoded (0, 0) RuneIds keep even a 24-bit mainnet payout Runestone compact!
+            assert!(
+                rs_out.script_pubkey.len() <= 240,
+                "{bits}-bit runestone too large: {} bytes",
+                rs_out.script_pubkey.len()
+            );
+            outputs.push(rs_out);
+            let tx = dummy_tx(outputs);
+            assert_eq!(Runestone::decipher(&tx), Some(Artifact::Runestone(rs)));
+            let total_in = cap_units * unit;
+            let alloc = Runestone::simulate(&tx, &BTreeMap::from([(id, total_in)])).unwrap();
+            let total_out: u128 = alloc.iter().filter_map(|m| m.get(&id).copied()).sum();
+            assert_eq!(total_out, total_in, "{bits}-bit payout burned runes");
+            assert!(alloc[bits as usize].is_empty(), "exact cap leaves 0 remainder on hub BTC out");
+        }
+    }
 }

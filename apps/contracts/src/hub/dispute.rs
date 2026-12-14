@@ -2682,14 +2682,19 @@ impl Openings {
         }
         let network = self.source.network().await?;
         let address = bitcoin::Address::from_script(script, network)?;
-        let txid: String = self
-            .wallet
-            .rpc(
-                "sendtoaddress",
-                serde_json::json!([address.to_string(), value.to_btc(), tag]),
-            )
-            .await
-            .context("fund a fee coin")?;
+        let txid: String = if let Some(ord) = self.ord() {
+            // Runes/Ordinals safety: never let Bitcoin Core's blind `sendtoaddress`
+            // pick a 330-sat Runic or inscribed UTXO to pay for a dispute/default fee coin!
+            self.send_btc_only_fee_coin(ord, script, value).await?
+        } else {
+            self.wallet
+                .rpc(
+                    "sendtoaddress",
+                    serde_json::json!([address.to_string(), value.to_btc(), tag]),
+                )
+                .await
+                .context("fund a fee coin")?
+        };
         #[cfg(feature = "faults")]
         if self
             .watch
@@ -2699,6 +2704,117 @@ impl Openings {
             bail!("a fee coin funded and lost, for a test");
         }
         self.coin_of(&txid, script).await
+    }
+
+
+    /// Fund a fee coin at `script` of `value` using strictly `ord`-verified
+    /// BTC-only UTXOs so Bitcoin Core coin selection never spends Runic or
+    /// inscribed UTXOs for `default`/`respond`/`disclose`/`assert` fees.
+    async fn send_btc_only_fee_coin(
+        &self,
+        ord: &crate::ord::OrdClient,
+        script: &ScriptBuf,
+        value: Amount,
+    ) -> Result<String> {
+        use std::str::FromStr;
+        let raw_unspent: serde_json::Value = self
+            .wallet
+            .rpc("listunspent", serde_json::json!([1]))
+            .await
+            .context("listunspent for BTC-only fee coin")?;
+        let mut candidates: Vec<(OutPoint, Amount)> = Vec::new();
+        for entry in raw_unspent.as_array().context("listunspent not array")? {
+            if !entry["spendable"].as_bool().unwrap_or(true)
+                || !entry["safe"].as_bool().unwrap_or(true)
+            {
+                continue;
+            }
+            let txid: bitcoin::Txid = entry["txid"].as_str().context("unspent txid")?.parse()?;
+            let vout = entry["vout"].as_u64().context("unspent vout")? as u32;
+            let btc = entry["amount"].as_f64().context("unspent amount")?;
+            let amt = Amount::from_btc(btc).context("unspent amount btc")?;
+            candidates.push((OutPoint { txid, vout }, amt));
+        }
+        // Prefer smallest clean BTC-only coins that cover the fee coin cleanly.
+        candidates.sort_by_key(|(_, amt)| *amt);
+
+        let dust = 330u64;
+        let rate_sat_vb = (((self.fee_rate().await.to_sat_per_kwu() as f64) * 4.0 / 1_000.0).ceil() as u64).max(2);
+        let mut chosen: Vec<OutPoint> = Vec::new();
+        let mut total_in = 0u64;
+        for (op, amt) in candidates {
+            if !ord.is_btc_only(op).await.unwrap_or(false) {
+                continue;
+            }
+            chosen.push(op);
+            total_in = total_in
+                .checked_add(amt.to_sat())
+                .context("fee coin input sum overflow")?;
+            let est_vsize = 11u64 + (chosen.len() as u64) * 68 + 2 * 43;
+            let est_fee = est_vsize * rate_sat_vb;
+            if total_in >= value.to_sat() + est_fee {
+                break;
+            }
+        }
+        let est_vsize = 11u64 + (chosen.len() as u64) * 68 + 2 * 43;
+        let fee = est_vsize * rate_sat_vb;
+        let change = total_in
+            .checked_sub(value.to_sat() + fee)
+            .context("hub wallet has insufficient BTC-only UTXOs to fund a fee coin")?;
+
+        let mut outputs = vec![TxOut {
+            value,
+            script_pubkey: script.clone(),
+        }];
+        if change >= dust {
+            let chg_addr_s: String = self
+                .wallet
+                .rpc("getrawchangeaddress", serde_json::json!(["bech32m"]))
+                .await
+                .context("getrawchangeaddress for BTC-only fee coin")?;
+            let chg_spk = bitcoin::Address::from_str(&chg_addr_s)?
+                .assume_checked()
+                .script_pubkey();
+            outputs.push(TxOut {
+                value: Amount::from_sat(change),
+                script_pubkey: chg_spk,
+            });
+        }
+        let unsigned = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: chosen
+                .into_iter()
+                .map(|op| bitcoin::TxIn {
+                    previous_output: op,
+                    script_sig: ScriptBuf::new(),
+                    sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: bitcoin::Witness::new(),
+                })
+                .collect(),
+            output: outputs,
+        };
+        let signed: serde_json::Value = self
+            .wallet
+            .rpc(
+                "signrawtransactionwithwallet",
+                serde_json::json!([bitcoin::consensus::encode::serialize_hex(&unsigned)]),
+            )
+            .await
+            .context("signrawtransactionwithwallet for BTC-only fee coin")?;
+        ensure!(
+            signed["complete"].as_bool().unwrap_or(false),
+            "signrawtransactionwithwallet incomplete for BTC-only fee coin: {signed}"
+        );
+        let signed_hex = signed["hex"]
+            .as_str()
+            .context("signed BTC-only fee coin missing hex")?;
+        let txid: String = self
+            .wallet
+            .rpc("sendrawtransaction", serde_json::json!([signed_hex]))
+            .await
+            .context("sendrawtransaction for BTC-only fee coin")?;
+        Ok(txid)
     }
 
     /// The coin paying `script` of the hub's wallet's transaction `txid`,
@@ -3026,19 +3142,22 @@ impl Openings {
         let key = &hub.keys().party.payment;
         let rate = self.fee_rate().await;
         let is_runes = o.base.parts().rune.is_some();
-        let probe = |rate| {
-            let to = dispute::fee_script(key)?;
-            if is_runes {
-                dispute::sweep_owned_runes(&left, &[], key, &wire, to, rate)
-            } else {
+        let first = if is_runes {
+            // Runes bit carriers (330 sat each) are always worth sweeping using
+            // a BTC-only wallet fee coin so none of the hub's Runes are stranded.
+            left[0].op
+        } else {
+            let probe = |rate| {
+                let to = dispute::fee_script(key)?;
                 dispute::sweep_owned(&left, &[], key, &wire, to, rate)
-            }
-        };
-        let Some(first) = self
-            .worth_sweeping(id, hub, o, (paid_at, tip), &left, rate, probe)
-            .await?
-        else {
-            return Ok(Played::Idle);
+            };
+            let Some(first) = self
+                .worth_sweeping(id, hub, o, (paid_at, tip), &left, rate, probe)
+                .await?
+            else {
+                return Ok(Played::Idle);
+            };
+            first
         };
         let ripe = self.ripe(o, first, paid_at, 0, None).await?;
         if !self.ready(id, ripe, false, tip)? {
@@ -3046,7 +3165,8 @@ impl Openings {
         }
         let to = self.payout_script().await?;
         let sweep = if is_runes {
-            dispute::sweep_owned_runes(&left, &[], key, &wire, to, rate)?
+            self.sweep_runes_with_wallet_fee(&left, key, &wire, to, rate)
+                .await?
         } else {
             dispute::sweep_owned(&left, &[], key, &wire, to, rate)?
         };
@@ -3173,15 +3293,21 @@ impl Openings {
         }
         let key = &hub.keys().party.payment;
         let rate = self.fee_rate().await;
-        let probe = |rate| {
-            let to = dispute::fee_script(key)?;
-            dispute::sweep_equivocated(&left, key, wires, to, rate)
-        };
-        let Some(first) = self
-            .worth_sweeping(id, hub, o, (paid_at, tip), &left, rate, probe)
-            .await?
-        else {
-            return Ok(Played::Idle);
+        let is_runes = o.base.parts().rune.is_some();
+        let first = if is_runes {
+            left[0].op
+        } else {
+            let probe = |rate| {
+                let to = dispute::fee_script(key)?;
+                dispute::sweep_equivocated(&left, key, wires, to, rate)
+            };
+            let Some(first) = self
+                .worth_sweeping(id, hub, o, (paid_at, tip), &left, rate, probe)
+                .await?
+            else {
+                return Ok(Played::Idle);
+            };
+            first
         };
         // Due before her outputs' wait (delta) ends, not a grace later.
         let by = paid_at.saturating_add(u32::from(o.base.parts().graph.delta));
@@ -3190,7 +3316,13 @@ impl Openings {
             return Ok(Played::Idle);
         }
         let to = self.payout_script().await?;
-        let Some(sweep) = dispute::sweep_equivocated(&left, key, wires, to, rate)? else {
+        let sweep = if is_runes {
+            self.sweep_runes_with_wallet_fee(&left, key, &wires.concat(), to, rate)
+                .await?
+        } else {
+            dispute::sweep_equivocated(&left, key, wires, to, rate)?
+        };
+        let Some(sweep) = sweep else {
             return Ok(Played::Idle);
         };
         if self.post(&sweep).await {
@@ -3209,6 +3341,114 @@ impl Openings {
     /// ended once the payout is deep, as if they were spent. Neither is a
     /// step of the hub's to act on, so a standby takes none (no
     /// [`Self::ready`]): its hub ends it, and the standby's ledger follows.
+    /// Sweep the hub's Runes payout outputs (`owned`), attaching a confirmed
+    /// BTC-only wallet UTXO (partitioned via `ord`) when the 330-sat bit
+    /// carriers alone cannot pay their WOTS script-path miner fee.
+    ///
+    /// Consolidated Runes land on `vout 0` (330 sat via Runes default
+    /// allocation) and BTC-only change returns on `vout 1`.
+    async fn sweep_runes_with_wallet_fee(
+        &self,
+        owned: &[Owned],
+        key: &bitcoin::key::Keypair,
+        wire: &[Vec<u8>],
+        to: ScriptBuf,
+        rate: FeeRate,
+    ) -> Result<Option<Transaction>> {
+        if let Some(tx) = dispute::sweep_owned_runes(owned, &[], key, wire, to.clone(), rate)? {
+            return Ok(Some(tx));
+        }
+        let ord = self
+            .ord()
+            .context("hub Runes sweep requires an --ord-url indexer to pick a BTC-only fee coin")?;
+        let raw_unspent: serde_json::Value = self
+            .wallet
+            .rpc("listunspent", serde_json::json!([1]))
+            .await
+            .context("listunspent for hub Runes sweep fee")?;
+        let mut candidates = Vec::new();
+        for entry in raw_unspent.as_array().context("listunspent not array")? {
+            if !entry["spendable"].as_bool().unwrap_or(true)
+                || !entry["safe"].as_bool().unwrap_or(true)
+            {
+                continue;
+            }
+            let txid: bitcoin::Txid = entry["txid"].as_str().context("unspent txid")?.parse()?;
+            let vout = entry["vout"].as_u64().context("unspent vout")? as u32;
+            let btc = entry["amount"].as_f64().context("unspent amount")?;
+            let value = Amount::from_btc(btc).context("unspent amount btc")?;
+            let spk = ScriptBuf::from_hex(
+                entry["scriptPubKey"].as_str().context("unspent spk")?,
+            )?;
+            candidates.push((
+                OutPoint { txid, vout },
+                TxOut {
+                    value,
+                    script_pubkey: spk,
+                },
+            ));
+        }
+        candidates.sort_by_key(|(_, out)| out.value);
+        for (op, out) in candidates {
+            if out.value.to_sat() < 1_000 {
+                continue;
+            }
+            if !ord.is_btc_only(op).await.unwrap_or(false) {
+                continue;
+            }
+            let Some((mut tx, prevouts, extra_start)) = dispute::build_runes_sweep_unsigned(
+                owned,
+                &[],
+                &[(op, out.clone())],
+                key,
+                wire,
+                to.clone(),
+                rate,
+            )?
+            else {
+                continue;
+            };
+            // Sign ONLY the hub wallet fee input via Bitcoin Core and copy its
+            // witness back so all pre-signed WOTS script-path witnesses stay intact.
+            let prevtxs: Vec<serde_json::Value> = tx
+                .input
+                .iter()
+                .zip(prevouts.iter())
+                .map(|(inp, prev)| {
+                    serde_json::json!({
+                        "txid": inp.previous_output.txid.to_string(),
+                        "vout": inp.previous_output.vout,
+                        "scriptPubKey": hex::encode(prev.script_pubkey.as_bytes()),
+                        "amount": prev.value.to_btc(),
+                    })
+                })
+                .collect();
+            let raw_hex = bitcoin::consensus::encode::serialize_hex(&tx);
+            let res: serde_json::Value = self
+                .wallet
+                .rpc(
+                    "signrawtransactionwithwallet",
+                    serde_json::json!([raw_hex, prevtxs]),
+                )
+                .await
+                .context("signrawtransactionwithwallet for hub Runes sweep")?;
+            let signed_hex = res["hex"]
+                .as_str()
+                .context("signrawtransactionwithwallet missing hex")?;
+            let signed_tx: Transaction = bitcoin::consensus::encode::deserialize_hex(signed_hex)
+                .context("decode signed hub Runes sweep")?;
+            let fee_wit = signed_tx
+                .input
+                .get(extra_start)
+                .map(|i| i.witness.clone())
+                .filter(|w| !w.is_empty())
+                .context("hub wallet failed to sign Runes sweep fee input")?;
+            tx.input[extra_start].witness = fee_wit;
+            return Ok(Some(tx));
+        }
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn worth_sweeping(
         &self,

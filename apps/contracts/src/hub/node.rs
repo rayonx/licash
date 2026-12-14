@@ -105,25 +105,28 @@ impl Openings {
             .context("runes funding missing F:0 contract output")?;
         let dust = 330u64;
 
-        // Check whether Alice's deposit UTXO carries any Runes (in addition to BTC).
+        // Reject any holder deposit carrying Runes or Ordinals inscriptions:
+        // opening fees must be clean BTC-only UTXOs (symmetric with Alice's guard).
         let deposit_info = ord.output(deposit).await?;
         ensure!(
             deposit_info.indexed && !deposit_info.spent,
             "holder deposit {} is not indexed/unspent in ord",
             deposit
         );
+        ensure!(
+            deposit_info.inscriptions.is_empty(),
+            "holder deposit {} carries inscription(s) {:?}; opening fee must be BTC-only",
+            deposit,
+            deposit_info.inscriptions
+        );
+        ensure!(
+            deposit_info.runes.is_empty(),
+            "holder deposit {} carries rune(s) {:?}; opening fee must be BTC-only",
+            deposit,
+            deposit_info.runes
+        );
         let mut input_target_runes: u128 = 0;
         let mut has_other_runes = false;
-        for (name, amt) in &deposit_info.runes {
-            let id = ord.rune_id_of(name).await?;
-            if id == rt.id {
-                input_target_runes = input_target_runes
-                    .checked_add(*amt)
-                    .context("deposit rune balance overflow")?;
-            } else if *amt > 0 {
-                has_other_runes = true;
-            }
-        }
 
         // Fetch confirmed wallet UTXOs from Bitcoin Core and partition via `ord`.
         let raw_unspent: Value = self

@@ -48,7 +48,7 @@ const TERMINAL_MARGIN: u64 = 2;
 /// counted whether the cap has one or not (the graph's terms do not say).
 /// Conservative upper bound (in vB) for a terminal Runestone `OP_RETURN`
 /// carrying binary-bit edicts plus a pointer for Runes contracts.
-const RUNESTONE_VSIZE: u64 = 120;
+const RUNESTONE_VSIZE: u64 = 240;
 
 pub fn terminal_vsize(g: &GraphTerms) -> u64 {
     let outputs = u64::from(g.bits.saturating_sub(g.low_bits)) + 1;
